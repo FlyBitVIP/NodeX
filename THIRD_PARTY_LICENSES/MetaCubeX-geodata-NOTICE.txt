@@ -1,0 +1,9 @@
+Offline geographical resources provided by MetaCubeX/meta-rules-dat, GPLv3.
+Source: https://github.com/MetaCubeX/meta-rules-dat
+Exact data snapshot: https://github.com/MetaCubeX/meta-rules-dat/tree/82471aee50b830e785eace0ffcd5283df2e769f1
+Build sources and attribution: https://github.com/MetaCubeX/meta-rules-dat/tree/4178770badecb1b349fbcd62c737e0d7a2079729
+GPLv3: https://www.gnu.org/licenses/gpl-3.0.html
+
+This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com/.
+GeoLite End User License Agreement: https://www.maxmind.com/en/geolite/eula
+Creative Commons BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/

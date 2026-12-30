@@ -1,0 +1,45 @@
+package tun
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestNodexIPv6Registration(t *testing.T) {
+	// 模拟 IPv6 接口行晚于 Wintun 会话就绪的情况。
+	missing := fmt.Errorf("interface: %w", windows.ERROR_NOT_FOUND)
+	for _, tc := range []struct {
+		name        string
+		writeErrors []error
+		probeErrors []error
+		want        error
+		waitMS      int
+	}{
+		{"正常", []error{nil}, nil, nil, 0},
+		{"接口延迟", []error{missing, nil}, []error{missing, nil}, nil, 120},
+		{"再次写入时尚未就绪", []error{missing, missing, nil}, []error{nil, nil}, nil, 120},
+		{"接口未绑定", []error{missing}, []error{missing, missing, missing, missing}, windows.ERROR_NOT_FOUND, 600},
+		{"拒绝访问", []error{windows.ERROR_ACCESS_DENIED}, nil, windows.ERROR_ACCESS_DENIED, 0},
+		{"查询接口失败", []error{missing}, []error{windows.ERROR_INVALID_PARAMETER}, windows.ERROR_INVALID_PARAMETER, 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes, probes := 0, 0
+			var waited time.Duration
+			err := nodexConfigureIPv6(func() error {
+				writes++
+				return tc.writeErrors[writes-1]
+			}, func() error {
+				probes++
+				return tc.probeErrors[probes-1]
+			}, func(d time.Duration) { waited += d })
+			if !errors.Is(err, tc.want) || writes != len(tc.writeErrors) || probes != len(tc.probeErrors) ||
+				waited != time.Duration(tc.waitMS)*time.Millisecond {
+				t.Fatalf("写入=%d 查询=%d 等待=%s 错误=%v", writes, probes, waited, err)
+			}
+		})
+	}
+}

@@ -1,0 +1,29 @@
+package dns
+
+import "net/netip"
+
+// Mihomo 换配置时沿用 IP 反查表，应用缓存的普通 DNS/Fake IP 需要继续有效。
+// 仅给 hosts 应答标记来源，防止旧订阅的静态地址被新订阅误识别为旧域名。
+type nodexMappedHost struct {
+	name   string
+	static bool
+}
+
+func (h *ResolverEnhancer) nodexMappedName(ip netip.Addr, entry nodexMappedHost) (string, bool) {
+	if !entry.static {
+		return entry.name, true
+	}
+	if !h.useHosts || (!h.ipv6 && ip.Is6()) {
+		return "", false
+	}
+	// 使用该解析器创建时的配置，不用临时预览或正在切换中的全局配置。
+	node, ok := h.nodexHosts.Search(entry.name, false)
+	if ok {
+		for _, addr := range node.IPs {
+			if addr == ip {
+				return entry.name, true
+			}
+		}
+	}
+	return "", false
+}

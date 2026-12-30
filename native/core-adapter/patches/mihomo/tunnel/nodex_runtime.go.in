@@ -1,0 +1,51 @@
+package tunnel
+
+import (
+	"context"
+	"sync/atomic"
+
+	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+)
+
+// 新配置包含一组相互引用的表，构建完后按整体发布。查询代理时可能已经
+// 持有规则匹配读锁，不能再次 RLock，否则并发更新等待写锁时会死锁。
+type nodexTables struct {
+	proxies       map[string]C.Proxy
+	providers     map[string]P.ProxyProvider
+	rules         []C.Rule
+	ruleProviders map[string]P.RuleProvider
+}
+
+type nodexRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newNodexLifetime() *nodexRun {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &nodexRun{ctx, cancel}
+}
+
+var nodexPublished atomic.Pointer[nodexTables]
+var nodexLifetime atomic.Pointer[nodexRun]
+
+func init() {
+	nodexLifetime.Store(newNodexLifetime())
+	nodexPublishLocked()
+}
+
+// 仅在初始化或持有 configMux 写锁时调用。更新策略组的选择仍使用原有对象。
+func nodexPublishLocked() {
+	nodexPublished.Store(&nodexTables{proxies, providers, rules, ruleProviders})
+	nodexRuleVersion.Add(1)
+}
+
+func NodexApplyTables(nodes map[string]C.Proxy, sources map[string]P.ProxyProvider,
+	list []C.Rule, subs map[string][]C.Rule, sets map[string]P.RuleProvider) {
+	configMux.Lock()
+	proxies, providers = nodes, sources
+	rules, subRules, ruleProviders = list, subs, sets
+	nodexPublishLocked()
+	configMux.Unlock()
+}

@@ -1,0 +1,54 @@
+{
+  "$schema": "./shared.schema.json",
+  "defaults": {
+    "mode": "rule",
+    "ports": {
+      "mixed": 7890,
+      "http": 0,
+      "socks": 0,
+      "redir": 0,
+      "tproxy": 0
+    },
+    "testUrl": "https://www.gstatic.com/generate_204",
+    "testTimeoutMs": 5000,
+    "subscriptionTimeoutMs": 5000,
+    "dnsQueryType": "A",
+    "dnsQueryTimeoutMs": 5000,
+    "windowsDnsListen": "0.0.0.0:1053",
+    "desktopTunMtu": 1500,
+    "desktopTunDnsHijack": "any:53",
+    "logLevel": "warning",
+    "tcpConcurrent": true,
+    "unifiedDelay": true,
+    "overrides": {
+      "etag-support": false,
+      "geodata-loader": "memconservative",
+      "geo-auto-update": true,
+      "geo-update-interval": 72
+    },
+    "trafficRetentionDays": 7
+  },
+  "limits": {
+    "minTestTimeoutMs": 1000,
+    "maxTestTimeoutMs": 30000,
+    "maxTestUrlLength": 2048,
+    "maxSubscriptionTimeoutMs": 2147483647,
+    "maxUserAgentLength": 512,
+    "maxTrafficRetentionDays": 180,
+    "minTunMtu": 1280,
+    "maxTunMtu": 9000,
+    "maxDnsHijackEntries": 16,
+    "maxDnsQueryTimeoutMs": 15000
+  },
+  "subscriptionUserAgent": {
+    "prefix": "mihomo.nodex/",
+    "suffix": " (clash.meta)",
+    "platforms": {
+      "windows": "Windows",
+      "macos": "Mac",
+      "android": "Android",
+      "ios": "iOS",
+      "linux": "Linux"
+    }
+  }
+}

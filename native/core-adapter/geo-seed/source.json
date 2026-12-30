@@ -1,0 +1,11 @@
+{
+  "repository": "MetaCubeX/meta-rules-dat",
+  "revision": "82471aee50b830e785eace0ffcd5283df2e769f1",
+  "files": [
+    {"name": "geoip.metadb", "asset": "geoip.metadb", "sha256": "ccb75e68e11818d53eb8ed42ef06e2a7d56047d41d5bd4c0397472bb14153420"},
+    {"name": "ASN.mmdb", "asset": "GeoLite2-ASN.mmdb", "sha256": "ba7c4964c71b51d28dc23eefd5e4376801bf90472d26f766648aae003af9388e"},
+    {"name": "GeoIP.dat", "asset": "geoip.dat", "sha256": "d4ec4c5e5d5a38c1399964ea9fd8c94288426a3b31b483904b67819fc07f4466"},
+    {"name": "GeoSite.dat", "asset": "geosite.dat", "sha256": "05383cf8d1086234116d0cff2af6dc595370b6a8c1197814168dc8a527a781d1"},
+    {"name": "BundleMRS.7z", "asset": "BundleMRS.7z", "sha256": "9b337a56c8648b9b02191bdd1d2a462b06920836700065b4943205e3f81a3bbc"}
+  ]
+}

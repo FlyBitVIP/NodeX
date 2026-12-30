@@ -1,0 +1,34 @@
+package resolver
+
+import "sync/atomic"
+
+// 解析器组装完成后和宿主安装观测器后各发布一次不可变快照。
+// 读取快照无需等待旧 DNS 查询或获取配置写锁。
+type NodexResolverState struct {
+	DefaultResolver         Resolver
+	ProxyServerHostResolver Resolver
+	DirectHostResolver      Resolver
+	DefaultHostMapper       Enhancer
+	DefaultService          Service
+	DefaultHosts            Hosts
+	UseSystemHosts          bool
+}
+
+var nodexDNS atomic.Pointer[NodexResolverState]
+
+func init() { NodexPublishDNS() }
+
+func NodexDNS() *NodexResolverState { return nodexDNS.Load() }
+
+// NodexPublishDNS 仅在调用方持有写权限且全部解析器字段就绪时发布快照。
+func NodexPublishDNS() {
+	nodexDNS.Store(&NodexResolverState{
+		DefaultResolver:         DefaultResolver,
+		ProxyServerHostResolver: ProxyServerHostResolver,
+		DirectHostResolver:      DirectHostResolver,
+		DefaultHostMapper:       DefaultHostMapper,
+		DefaultService:          DefaultService,
+		DefaultHosts:            DefaultHosts,
+		UseSystemHosts:          UseSystemHosts,
+	})
+}

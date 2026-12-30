@@ -1,0 +1,43 @@
+package outbound
+
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+
+	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+// 只在规则已选中 DIRECT 后检查。系统 VPN、PacketFlow 和代理端口均可能收到
+// 应用缓存的 IPv6 字面量，此时没有 DNS 查询；域名则仍可按原直连解析器查 A 记录。
+func (d *Direct) nodexDirectFamily(m *C.Metadata) (C.DNSPrefer, error) {
+	if !resolver.DisableIPv6.Load() {
+		return d.prefer, nil
+	}
+	// 保留上游错误类型，避免把确定的地址族冲突当成临时解析失败反复重试。
+	if d.prefer == C.IPv6Only || nodexIPv6Target(m) {
+		return d.prefer, fmt.Errorf("IPv6 已关闭，DIRECT 无法连接 IPv6 目标（地址族不匹配）：%w", resolver.ErrIPVersion)
+	}
+	return C.IPv4Only, nil
+}
+
+func nodexIPv6Target(m *C.Metadata) bool {
+	if m.Host == "" {
+		return m.DstIP.Unmap().Is6()
+	}
+	if strings.Contains(m.Host, ":") {
+		ip, _ := netip.ParseAddr(m.Host)
+		return ip.Unmap().Is6()
+	}
+	// 静态 hosts 只有 IPv6 时不可退回公网 DNS，也不可随机选到双栈列表中的 IPv6。
+	if node, ok := resolver.NodexDNS().DefaultHosts.Search(m.Host, false); ok {
+		for _, ip := range node.IPs {
+			if ip.Unmap().Is4() {
+				return false
+			}
+		}
+		return len(node.IPs) > 0
+	}
+	return false
+}

@@ -1,0 +1,6 @@
+//go:build darwin && !ios
+
+package tun
+
+// 仅供 macOS 授权助手传递 utun 的副本。原描述符和临时 DNS 仍由 NativeTun 管理。
+func (t *NativeTun) NodexDescriptor() int { return t.tunFd }

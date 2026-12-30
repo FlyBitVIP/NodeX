@@ -1,0 +1,38 @@
+package statistic
+
+import C "github.com/metacubex/mihomo/constant"
+
+// 只在用户连接已拨通、尚未持有模式锁时识别来源。内部 DNS 和链式拨号
+// 不提供回调。计量范围包括首包、普通读写和零拷贝路径。
+type NodexCount func(manager *Manager, upload, download int64)
+
+var NodexPrepareTraffic = func(*C.Metadata) NodexCount { return nil }
+
+type nodexManager struct {
+	*Manager
+	count NodexCount
+}
+
+func nodexMeter(manager *Manager, counts []NodexCount) nodexManager {
+	m := nodexManager{Manager: manager}
+	if len(counts) != 0 {
+		m.count = counts[0]
+	}
+	return m
+}
+
+func (m nodexManager) PushUploaded(n int64) {
+	if m.count == nil {
+		m.Manager.PushUploaded(n)
+		return
+	}
+	m.count(m.Manager, n, 0)
+}
+
+func (m nodexManager) PushDownloaded(n int64) {
+	if m.count == nil {
+		m.Manager.PushDownloaded(n)
+		return
+	}
+	m.count(m.Manager, 0, n)
+}

@@ -1,0 +1,74 @@
+package dns
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+)
+
+// 物理 DNS 由宿主读取。全局解析器、引导解析器和各条策略中的 system
+// 共享同一份只读快照。空快照明确表示无可用上游，不启用内核自带的公共 DNS。
+type nodexSystemSnapshot struct {
+	clients []dnsClient
+	reason  error
+	prefix  string
+}
+
+var nodexSystem atomic.Pointer[nodexSystemSnapshot]
+var nodexEpoch atomic.Uint64
+
+func NodexSetSystemDNS(servers []NameServer, reason string) {
+	s := &nodexSystemSnapshot{
+		clients: transform(servers, nil),
+		prefix:  strconv.FormatUint(nodexEpoch.Add(1), 10) + "/",
+	}
+	if len(s.clients) == 0 {
+		if reason == "" {
+			reason = "当前网络没有可用的系统 DNS"
+		}
+		s.reason = errors.New(reason)
+	}
+	nodexSystem.Store(s)
+}
+
+// 直连复用规则解析结果时也要核对同一个物理网络快照。
+func NodexDNSNetwork() string { return nodexDNSKey("") }
+
+// 缓存键和请求合并键在请求开始时固定，网络切换前发出的查询不会写入新缓存。
+func nodexDNSKey(q string) string {
+	if s := nodexSystem.Load(); s != nil {
+		return s.prefix + q
+	}
+	return q
+}
+
+// 每个并发请求独占一个下标，等待整组失败后才按配置顺序汇总。
+// 错误标签不包含 URL 用户名、路径、参数或 url.Error 中的原始地址。
+func NodexDNSError(address string, cause error) error {
+	if u, err := url.Parse(address); err == nil && u.Host != "" {
+		address = u.Scheme + "://" + u.Host
+	} else if strings.ContainsAny(address, "@?#\r\n") {
+		address = "DNS"
+	}
+	var transport *url.Error
+	if errors.As(cause, &transport) && transport.Err != nil {
+		cause = transport.Err
+	}
+	return fmt.Errorf("%s: %w", address, cause)
+}
+
+func nodexDNSFailures(clients []dnsClient, failures []error) error {
+	var details []error
+	for i, cause := range failures {
+		if cause != nil {
+			details = append(details, NodexDNSError(clients[i].Address(), cause))
+		}
+	}
+	if len(details) == 0 {
+		return errors.New("当前 DNS 组没有可用的上游")
+	}
+	return errors.Join(details...)
+}

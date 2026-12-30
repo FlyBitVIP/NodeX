@@ -1,0 +1,42 @@
+package tunnel
+
+import (
+	"net/netip"
+
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/randv2"
+)
+
+// 规则匹配和 TCP 拨号共用选定的 hosts 地址。
+// 分别随机选择双栈地址可能使仅限 IPv4 的 DIRECT 收到 IPv6 地址。
+func nodexHostIP(node *resolver.HostValue, current netip.Addr) netip.Addr {
+	only4 := resolver.DisableIPv6.Load()
+	// 在候选 IPv4 中等概率选一个，不在共享 hosts 切片上原地筛选。
+	var v4 netip.Addr
+	count := 0
+	keep := false
+	for _, ip := range node.IPs {
+		if ip == current {
+			if !only4 || ip.Is4() {
+				return ip
+			}
+			keep = true
+		}
+		if only4 && ip.Is4() {
+			count++
+			if count == 1 || randv2.IntN(count) == 0 {
+				v4 = ip
+			}
+		}
+	}
+	if v4.IsValid() {
+		return v4
+	}
+	// 仅有 IPv6 记录时按原目标分流。远端代理可转发该地址，
+	// DIRECT 在地址族不匹配时返回错误，不向外部 DNS 查询静态记录。
+	if keep {
+		return current
+	}
+	ip, _ := node.RandIP()
+	return ip
+}

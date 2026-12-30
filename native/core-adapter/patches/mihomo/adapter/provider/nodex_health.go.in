@@ -1,0 +1,88 @@
+package provider
+
+import (
+	"context"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/common/utils"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+// 策略组共享节点实例及其测速历史。按实例而非名称合并，避免同名节点、
+// 热更新前后的节点、不同 URL 或校验规则互相借用结果。
+type nodexHealthKey struct {
+	proxy   C.Proxy
+	url     string
+	status  string
+	timeout time.Duration
+	unified bool
+}
+
+type nodexHealthRun struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+}
+
+var nodexHealth = struct {
+	sync.Mutex
+	active map[nodexHealthKey]*nodexHealthRun
+}{active: make(map[nodexHealthKey]*nodexHealthRun)}
+
+// 仅合并同时进行的后台检查。手动测速独立调用 URLTest。
+func nodexHealthTest(ctx context.Context, p C.Proxy, url string, expected utils.IntRanges[uint16], timeout time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || reflect.ValueOf(p).Kind() != reflect.Pointer {
+		_, _ = p.URLTest(ctx, url, expected)
+		return
+	}
+	key := nodexHealthKey{p, url, expected.String(), timeout, adapter.UnifiedDelay.Load()}
+	nodexHealth.Lock()
+	run := nodexHealth.active[key]
+	if run == nil {
+		// 沿用首个检查的截止时间。某个组退出时，其他组仍可等到同一结果。
+		probe, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		run = &nodexHealthRun{done: make(chan struct{}), cancel: cancel}
+		nodexHealth.active[key] = run
+		go func() {
+			defer cancel()
+			_, _ = p.URLTest(probe, url, expected)
+			nodexHealth.Lock()
+			if nodexHealth.active[key] == run {
+				delete(nodexHealth.active, key)
+			}
+			close(run.done)
+			nodexHealth.Unlock()
+		}()
+	}
+	run.waiters++
+	nodexHealth.Unlock()
+
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+		// URLTest 可能在超时后才写入失败记录。等待写入完成后，
+		// 策略组才能读取最新结果并释放并发名额。
+		if ctx.Err() == context.DeadlineExceeded {
+			<-run.done
+			return
+		}
+		nodexHealth.Lock()
+		run.waiters--
+		last := run.waiters == 0 && nodexHealth.active[key] == run
+		if last {
+			delete(nodexHealth.active, key)
+		}
+		nodexHealth.Unlock()
+		if last {
+			run.cancel()
+			<-run.done
+		}
+	}
+}

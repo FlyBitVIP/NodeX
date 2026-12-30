@@ -1,0 +1,198 @@
+package session
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"sync"
+	"time"
+)
+
+// 每个 AnyTLS 客户端独立限流，其他节点和已建立的连接不受影响。
+// 只在复用失败后短暂开启，正常首次建连、健康会话借出不排队。
+const nodexMaxRecovery = 4
+
+type nodexRecovery struct {
+	mu       sync.Mutex
+	slots    chan struct{}
+	until    time.Time
+	next     time.Time
+	failures int
+}
+
+// 单次补拨失败后透传底层错误，阻止域名轮试和隧道层重复拨号。
+type nodexRecoveryError struct{ cause error }
+
+func (e *nodexRecoveryError) Error() string            { return "AnyTLS: recovery failed: " + e.cause.Error() }
+func (e *nodexRecoveryError) Unwrap() error            { return e.cause }
+func (*nodexRecoveryError) NodexAnyTLSRetryExhausted() {}
+
+func (r *nodexRecovery) enter(ctx, lifetime context.Context, retry bool) (bool, error) {
+	r.mu.Lock()
+	now := time.Now()
+	if !now.Before(r.until) {
+		r.failures = 0
+		if !retry {
+			r.mu.Unlock()
+			return false, nil
+		}
+	}
+	if retry {
+		r.until = now.Add(5 * time.Second)
+	}
+	if r.slots == nil {
+		r.slots = make(chan struct{}, nodexMaxRecovery)
+	}
+	slots := r.slots
+	r.mu.Unlock()
+
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-lifetime.Done():
+		return false, io.ErrClosedPipe
+	}
+	for {
+		r.mu.Lock()
+		wait := time.Until(r.next)
+		r.mu.Unlock()
+		if wait <= 0 {
+			return true, nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			<-slots
+			return false, ctx.Err()
+		case <-lifetime.Done():
+			timer.Stop()
+			<-slots
+			return false, io.ErrClosedPipe
+		}
+	}
+}
+
+func (r *nodexRecovery) leave(err error, ctx, lifetime context.Context) {
+	r.mu.Lock()
+	if err == nil {
+		r.failures = 0
+		r.next = time.Time{}
+	} else if ctx.Err() != context.Canceled && lifetime.Err() == nil {
+		// 最长退避 2 秒。并发失败共享下一次放行时间，不能排成数十秒的重连队列。
+		delay := (125 * time.Millisecond) << r.failures
+		if r.failures < 3 {
+			r.failures++
+		}
+		now := time.Now()
+		next := now.Add(delay + rand.N(delay))
+		if next.After(r.next) {
+			r.next = next
+		}
+		r.until = now.Add(5 * time.Second)
+	}
+	// 用户主动取消只释放并发名额，不代表线路已经恢复。
+	r.mu.Unlock()
+	<-r.slots
+}
+
+// NodexCreateStream 的回调仅写协议要求的目标地址，不得包含业务首包。
+// 流交付给调用方后不做透明重试，避免重发付款、上传、一次性握手等数据。
+func (c *Client) NodexCreateStream(ctx context.Context, address func(net.Conn) error) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.die.Err() != nil {
+		return nil, io.ErrClosedPipe
+	}
+	if !c.disableReuse {
+		if s := c.getIdleSession(); s != nil {
+			if err := s.nodexCheck(ctx); err == nil {
+				if err := ctx.Err(); err != nil {
+					c.nodexPark(s, s.reuse.idleAt)
+					return nil, err
+				}
+				st, err := c.nodexStart(ctx, s, address)
+				if err == nil {
+					return st, nil
+				}
+				// 目标明确拒绝、无效地址等错误不属于旧传输故障。
+				if !s.IsClosed() || ctx.Err() != nil || c.die.Err() != nil {
+					return nil, err
+				}
+			} else if ctx.Err() != nil {
+				// 等待回包时由调用者取消，不判定节点失效，下次仍须验证。
+				c.nodexPark(s, s.reuse.idleAt)
+				return nil, ctx.Err()
+			} else {
+				_ = s.Close()
+			}
+			return c.nodexDial(ctx, address, true)
+		}
+	}
+	return c.nodexDial(ctx, address, false)
+}
+
+func (c *Client) nodexStart(ctx context.Context, s *Session, address func(net.Conn) error) (*Stream, error) {
+	// 首个 SYN 和目标地址可能合并写入，阻塞期间允许取消。
+	// 流交付或对端关闭后解除取消回调，防止旧请求关闭已复用的连接。
+	stop := sync.OnceValue(context.AfterFunc(ctx, func() { _ = s.Close() }))
+	st, err := c.nodexAttach(s, stop)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	if address != nil {
+		if err := address(st); err != nil {
+			stop()
+			_ = st.Close()
+			return nil, err
+		}
+	}
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	return st, nil
+}
+
+func (c *Client) nodexDial(ctx context.Context, address func(net.Conn) error, retry bool) (conn net.Conn, err error) {
+	// 限流与重试次数独立。首次拨号在限流期间仍可尝试其他入口 IP。
+	if retry {
+		defer func() {
+			if err != nil {
+				err = &nodexRecoveryError{err}
+			}
+		}()
+	}
+	limited, err := c.recovery.enter(ctx, c.die, retry)
+	if err != nil {
+		return nil, err
+	}
+	if limited {
+		defer func() { c.recovery.leave(err, ctx, c.die) }()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.die.Err() != nil {
+		return nil, io.ErrClosedPipe
+	}
+	// 底层握手完成前尚未登记到 sessions，客户端退出也需要中断这次拨号。
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.die, cancel)
+	s, err := c.createSession(dialCtx)
+	stop()
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
+	st, err := c.nodexStart(ctx, s, address)
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}

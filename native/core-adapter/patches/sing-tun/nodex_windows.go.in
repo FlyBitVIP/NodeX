@@ -1,0 +1,83 @@
+package tun
+
+import (
+	"errors"
+	"fmt"
+	"syscall"
+	"time"
+
+	"github.com/metacubex/sing-tun/internal/winipcfg"
+	"golang.org/x/sys/windows"
+)
+
+// Wintun 会话已打开时，Windows 的 IPv6 接口行仍可能尚未就绪。
+// 首次写入正常时不额外查询接口。仅对 ERROR_NOT_FOUND 等待同一 LUID，
+// 累计等待最多 600ms，不重复创建网卡，不重写 IPv4，也不修改系统协议绑定。
+func nodexConfigureIPv6(write, ready func() error, sleep func(time.Duration)) error {
+	err := write()
+	for _, delay := range [...]time.Duration{40, 80, 160, 320} {
+		if !errors.Is(err, windows.ERROR_NOT_FOUND) {
+			break
+		}
+		sleep(delay * time.Millisecond)
+		if err = ready(); err == nil {
+			err = write()
+		}
+	}
+	if errors.Is(err, windows.ERROR_NOT_FOUND) {
+		return fmt.Errorf("虚拟网卡 IPv6 接口未就绪，请检查 IPv6 绑定或关闭 Nodex 的 IPv6 后重试：%w", err)
+	}
+	return err
+}
+
+func (t *NativeTun) nodexSetIPv6(luid winipcfg.LUID) error {
+	const family = winipcfg.AddressFamily(windows.AF_INET6)
+	return nodexConfigureIPv6(func() error {
+		return luid.SetIPAddressesForFamily(family, t.options.Inet6Address)
+	}, func() error {
+		_, err := luid.IPInterface(family)
+		return err
+	}, time.Sleep)
+}
+
+// 名称和索引都可能在重建后复用，按正在配置的 LUID 读取适配器快照。
+// 接口尚未枚举出来时记录 unknown，不能把这个状态误报成用户禁用了 IPv6。
+func (t *NativeTun) nodexAdapterInfo() string {
+	luid := winipcfg.LUID(t.adapter.LUID())
+	var index uint32
+	binding := "unknown"
+	rows, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagIncludeAllInterfaces|winipcfg.GAAFlagSkipAll)
+	if err == nil {
+		for _, row := range rows {
+			if row.LUID == luid {
+				index = row.IfIndex
+				binding = fmt.Sprint(row.Flags&winipcfg.IPAAFlagIpv6Enabled != 0)
+				break
+			}
+		}
+	}
+	if index == 0 {
+		if row, err := luid.Interface(); err == nil {
+			index = row.InterfaceIndex
+		}
+	}
+	return fmt.Sprintf("luid=%d if_index=%d ipv6_binding=%s ipv6_prefix=%v", luid, index, binding, t.options.Inet6Address)
+}
+
+// 失败后上游会立即关闭设备，须在此之前保留诊断数据。保留原始错误链和本地化错误文本。
+func (t *NativeTun) nodexSetupError(err error) error {
+	var errno syscall.Errno
+	detail := t.nodexAdapterInfo()
+	if errors.As(err, &errno) {
+		detail += fmt.Sprintf(" win32=%d", errno)
+	}
+	return fmt.Errorf("%w (%s)", err, detail)
+}
+
+func (t *NativeTun) nodexCloseAdapter() {
+	luid := t.adapter.LUID()
+	t.adapter.Close()
+	if t.options.Logger != nil {
+		t.options.Logger.Debug("[TUN] Wintun close returned luid=", luid, " time_ms=", time.Now().UnixMilli())
+	}
+}

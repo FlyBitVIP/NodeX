@@ -1,0 +1,165 @@
+package tunnel
+
+import (
+	"context"
+	"net/netip"
+	"strconv"
+	"sync/atomic"
+
+	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/sniffer"
+	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/tunnel/statistic"
+)
+
+// 同一出口的多个 UDP 目标可共用源端口，但每个目标独立匹配路由。
+// 各 UDP worker 的缓存只保存匹配结果，不持有订阅、连接或报文。
+// 缓存槽冲突时重新匹配。
+type nodexUDPFlow struct {
+	source, inbound, user, rules string
+	target                       netip.AddrPort
+	kind                         C.Type
+	epoch                        uint64
+	rulesVersion                 uint64
+	mode                         TunnelMode
+}
+
+type nodexUDPCached struct {
+	flow nodexUDPFlow
+	key  string
+	done <-chan struct{}
+}
+
+type nodexUDPCache [128]nodexUDPCached
+
+var nodexUDPEpoch atomic.Uint64
+var nodexRuleVersion atomic.Uint64
+
+// 手动或定时更新远程规则集后，仅使当前配置的 UDP 匹配缓存失效。
+// 已退出订阅的更新不影响新规则。
+func (t tunnel) NodexRuleUpdated(changed P.RuleProvider) {
+	if current := RuleProviders()[changed.Name()]; current != nil && current.Strategy() == changed.Strategy() {
+		nodexRuleVersion.Add(1)
+	}
+}
+
+type nodexUDPRoute struct {
+	key   string
+	slot  *nodexUDPCached
+	flow  nodexUDPFlow
+	proxy C.Proxy
+	rule  C.Rule
+}
+
+func (cache *nodexUDPCache) prepare(source string, m, checked *C.Metadata, selected *outboundMode, sd *sniffer.Dispatcher, epoch uint64) (nodexUDPRoute, error) {
+	r := nodexUDPRoute{key: source}
+	// TProxy 的回写表有自己的键约定。Nodex 的用户入口仅处理 TUN 和 SOCKS UDP。
+	if !followsRouteMode(m) || (m.Type != C.TUN && m.Type != C.SOCKS5) {
+		return r, nil
+	}
+	// 域名、Fake IP 和需要嗅探的流量按原始目标隔离。
+	// 解析和嗅探异步执行，UDP worker 无需等待 DNS 或 QUIC 分片。
+	version := nodexRuleVersion.Load()
+	if checked.Host != "" || !checked.DstIP.IsValid() || m.DstPort == 443 || sd.NodexMaySniffUDP(m) {
+		r.key = nodexUDPKey(source, m.Type, epoch) + "|dst|" + strconv.FormatUint(version, 10) + "|" + m.RemoteAddress()
+		return r, nil
+	}
+	r.flow = nodexUDPFlow{source, m.InName, m.InUser, m.SpecialRules, m.AddrPort(), m.Type, epoch, version, selected.value}
+	ip := r.flow.target.Addr().As16()
+	index := utils.MapHash(source) ^ uint64(m.DstPort) ^ uint64(ip[15]) ^ uint64(ip[7])
+	r.slot = &cache[index%uint64(len(cache))]
+	if slot := r.slot; slot.done != nil && slot.flow == r.flow {
+		select {
+		case <-slot.done:
+		default:
+			r.key = slot.key
+			return r, nil
+		}
+	}
+	// 真实 IP 的路由匹配可能查询应用信息，匹配期间不能持有模式发布锁。
+	proxy, rule, _, err := resolveMetadataAtMode(selected.ctx, checked, selected.value)
+	if err != nil {
+		return r, err
+	}
+	r.proxy, r.rule = proxy, rule
+	r.key = nodexUDPKey(source, m.Type, epoch)
+	if checked.DstIP.Is4() {
+		r.key += "|4|"
+	} else {
+		r.key += "|6|"
+	}
+	// 负载均衡组可能按目的地址选择不同成员，此时不能只按组名共享套接字。
+	for p := proxy; p != nil; p = p.Unwrap(checked, false) {
+		if p.Type() == C.LoadBalance {
+			r.key += "dst|" + proxy.Name() + "|" + m.RemoteAddress()
+			return r, nil
+		}
+	}
+	r.key += "out|" + proxy.Name()
+	return r, nil
+}
+
+func nodexUDPKey(source string, kind C.Type, epoch uint64) string {
+	return source + "|" + strconv.Itoa(int(kind)) + "|" + strconv.FormatUint(epoch, 10)
+}
+
+func (r *nodexUDPRoute) remember(sender C.PacketSender) {
+	if raw, ok := sender.(*packetSender); ok && r.slot != nil && r.proxy != nil {
+		*r.slot = nodexUDPCached{r.flow, r.key, raw.ctx.Done()}
+	}
+}
+
+func (r *nodexUDPRoute) resolve(ctx context.Context, m, checked *C.Metadata, selected TunnelMode) (C.Proxy, C.Rule, context.Context, error) {
+	if r.proxy == nil {
+		return resolveMetadataAtMode(ctx, m, selected)
+	}
+	// 直接复用首包已匹配的元数据和出口，避免重复计数及重复执行进程匹配。
+	*m = *checked
+	return r.proxy, r.rule, ctx, nil
+}
+
+// 调用方持有 modeMux 写锁。尚未登记的请求不会出现在连接列表中，也必须取消。
+func nodexRetirePendingUDP() []*udpModeSetup {
+	nodexUDPEpoch.Add(1)
+	var setups []*udpModeSetup
+	mode.Load().pendingUDP.Range(func(key, _ any) bool {
+		setups = append(setups, key.(*udpModeSetup))
+		return true
+	})
+	return setups
+}
+
+// 完整停机由调用方清理所有已登记连接。收包已暂停，在与 TCP/UDP 登记
+// 相同的锁内撤销旧运行身份。原端口、原模式立即重启也不能接管旧拨号。
+func NodexStopPending() {
+	modeMux.Lock()
+	setups := nodexRetirePendingUDP()
+	previous := mode.Load()
+	retired := nodexLifetime.Swap(newNodexLifetime())
+	mode.Store(newOutboundMode(previous.value))
+	modeMux.Unlock()
+	retired.cancel()
+	previous.cancel()
+	for _, setup := range setups {
+		setup.cancel()
+		setup.sender.Close()
+	}
+}
+
+// 成功提交新订阅或新规则时才切代。先隔离 NAT 键，再在控制锁外释放旧 UDP；
+// 已建立的 TCP 不受影响。旧拨号即便稍后完成也不能登记到新一代。
+func NodexBeginResetUDP(onRetire func(*statistic.TrackerInfo)) func() {
+	modeMux.Lock()
+	setups := nodexRetirePendingUDP()
+	var connections []statistic.Tracker
+	modeUDPDone.Range(func(key, _ any) bool {
+		connections = append(connections, key.(statistic.Tracker))
+		return true
+	})
+	modeMux.Unlock()
+	if len(setups) == 0 && len(connections) == 0 {
+		return nil
+	}
+	return func() { retireModeConnections(setups, connections, onRetire) }
+}

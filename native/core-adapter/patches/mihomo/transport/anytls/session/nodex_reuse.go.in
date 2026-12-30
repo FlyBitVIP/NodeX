@@ -1,0 +1,202 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// 每条业务流单独拥有确认状态。即使 Stop 时计时器已经开始执行，
+// 只有率先从 pending 转移的协程才有权处理这条流，绝不关闭后续流。
+const (
+	nodexPending uint32 = iota
+	nodexAcknowledged
+	nodexConfirmed
+	nodexEnded
+	nodexExpired
+)
+
+type nodexStreamWatch struct {
+	state       atomic.Uint32
+	readTimeout atomic.Bool
+	timer       *time.Timer
+	opened      time.Time
+}
+
+const nodexAckTimeout = 3 * time.Second
+
+func (st *Stream) nodexWatchStream() {
+	st.watch.opened = time.Now()
+	if st.id < 2 || st.sess.peerVersion.Load() < 2 {
+		return
+	}
+	// 目标建连较慢时，超时仅关闭未确认的流。下次复用前单独验证底层会话。
+	st.watch.timer = time.AfterFunc(nodexAckTimeout, func() {
+		if st.watch.state.CompareAndSwap(nodexPending, nodexExpired) {
+			_ = st.closeWithError(errors.New("AnyTLS: stream acknowledgement timeout"))
+		}
+	})
+}
+
+func (st *Stream) nodexConfirm(state uint32) {
+	if st.watch.state.CompareAndSwap(nodexPending, state) && st.watch.timer != nil {
+		st.watch.timer.Stop()
+	}
+}
+
+func (s *Session) nodexConfirmStream(sid uint32) {
+	// 正常确认与有内容的拒绝分开处理，拒绝必须等错误正文接收完整。
+	s.streamLock.RLock()
+	st := s.streams[sid]
+	s.streamLock.RUnlock()
+	if st != nil {
+		st.nodexConfirm(nodexAcknowledged)
+	}
+}
+
+func (st *Stream) nodexReceivedData() {
+	// 兼容先回数据的服务端，正常传输只做无锁读取。
+	switch st.watch.state.Load() {
+	case nodexPending:
+		st.nodexConfirm(nodexConfirmed)
+	case nodexAcknowledged:
+		st.watch.state.CompareAndSwap(nodexAcknowledged, nodexConfirmed)
+	}
+}
+
+func (st *Stream) nodexFinishStream(local bool) {
+	if st.watch.state.CompareAndSwap(nodexPending, nodexEnded) && st.watch.timer != nil {
+		st.watch.timer.Stop()
+	}
+	// 会话池每次独占借出一条流。回调也可能从收包协程或持锁的 Close 进入，
+	// 回调只标记待验证状态，以免在锁内等待对端或重连。
+	if st.recycleDone != nil {
+		state := st.watch.state.Load()
+		// 已确认后回程中断时应用可能直接放弃。只在本地关闭且一直无数据时
+		// 标记待验证，绝不因目标响应慢主动中断已确认的流。
+		silent := local && state == nodexAcknowledged && time.Since(st.watch.opened) >= nodexAckTimeout
+		st.sess.reuse.suspect = state == nodexEnded || state == nodexExpired || silent || st.watch.readTimeout.Load()
+	}
+}
+
+const nodexProbeIdle = 15 * time.Second
+
+type nodexSessionHealth struct {
+	// 由借用方独占，经 idleSessionLock 发布给下一位借用方。
+	key     uint64
+	idleAt  time.Time
+	suspect bool
+	rtt     time.Duration
+
+	// 心跳与业务 ACK 分开编号。只有当前探测的回包才能唤醒等待者。
+	mu    sync.Mutex
+	id    uint32
+	reply chan struct{}
+}
+
+func (c *Client) nodexPark(s *Session, now time.Time) {
+	c.idleSessionLock.Lock()
+	defer c.idleSessionLock.Unlock()
+	if s.IsClosed() || c.die.Err() != nil {
+		return
+	}
+	s.idleSince = now
+	s.reuse.idleAt = now
+	s.reuse.key = math.MaxInt64 - s.seq
+	if s.reuse.suspect && s.peerVersion.Load() >= 2 {
+		// 优先取正常会话。挂起的会话也受空闲清理和容量限制。
+		s.reuse.key |= 1 << 63
+	}
+	c.idleSession.Insert(s.reuse.key, s)
+}
+
+func (s *Session) nodexHeartResponse(id uint32) {
+	h := &s.reuse
+	h.mu.Lock()
+	if h.id == id && h.reply != nil {
+		close(h.reply)
+		h.reply = nil
+	}
+	h.mu.Unlock()
+}
+
+func (h *nodexSessionHealth) probeWindow() time.Duration {
+	// 仅用原生心跳往返时间估算，避免把远端网站的建连耗时计入节点延迟。
+	wait := 3*h.rtt + 250*time.Millisecond
+	if wait < 750*time.Millisecond {
+		return 750 * time.Millisecond
+	}
+	if wait > 1500*time.Millisecond {
+		return 1500 * time.Millisecond
+	}
+	return wait
+}
+
+// 新流发出 SYN 前才探测。健康热连接、旧协议、禁用复用及首次拨号均不增加往返。
+func (s *Session) nodexCheck(ctx context.Context) error {
+	h := &s.reuse
+	if s.peerVersion.Load() < 2 || (!h.suspect && time.Since(h.idleAt) < nodexProbeIdle) {
+		return nil
+	}
+	h.suspect = true
+	reply := make(chan struct{})
+	h.mu.Lock()
+	h.id++
+	id := h.id
+	h.reply = reply
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.reply = nil
+		h.mu.Unlock()
+	}()
+
+	start := time.Now()
+	window := h.probeWindow()
+	// 两次探测共用同一个 ID，第二次等待时也接受第一次的延迟回包。
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.IsClosed() {
+			return io.ErrClosedPipe
+		}
+		// 控制帧写入和回包等待共用超时预算，两次探测合计最多 3 秒。
+		// 写入失败或取消回调已启动时关闭会话，避免后续业务复用不完整的帧。
+		end := time.Now().Add(window)
+		writeCtx, cancel := context.WithDeadline(ctx, end)
+		stop := context.AfterFunc(writeCtx, func() { _ = s.Close() })
+		_, err := s.writeControlFrame(newFrame(cmdHeartRequest, id))
+		stopped := stop()
+		cancel()
+		if !stopped || err != nil {
+			_ = s.Close()
+			return io.ErrClosedPipe
+		}
+		timer := time.NewTimer(time.Until(end))
+		select {
+		case <-reply:
+			timer.Stop()
+			rtt := time.Since(start)
+			if h.rtt == 0 {
+				h.rtt = rtt
+			} else {
+				h.rtt = (3*h.rtt + rtt) / 4
+			}
+			h.suspect = false
+			return nil
+		case <-s.die:
+			timer.Stop()
+			return io.ErrClosedPipe
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return errors.New("AnyTLS: idle session heartbeat timeout")
+}

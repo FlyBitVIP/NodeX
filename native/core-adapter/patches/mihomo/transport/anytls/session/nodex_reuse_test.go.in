@@ -1,0 +1,295 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/metacubex/mihomo/transport/anytls/padding"
+)
+
+// 使用虚拟时间与双工管道检查探测边界，不依赖 CI 的实际调度速度。
+func nodexTestPeer(t *testing.T) (*Session, net.Conn) {
+	t.Helper()
+	a, b := net.Pipe()
+	s := NewClientSession(a, nil, "")
+	s.sendPadding = false
+	s.peerVersion.Store(2)
+	t.Cleanup(func() { s.Close(); b.Close() })
+	return s, b
+}
+
+func TestNodexIdleHealth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, peer := nodexTestPeer(t)
+		go io.Copy(io.Discard, peer)
+		s.reuse.idleAt = time.Now()
+		if err := s.nodexCheck(t.Context()); err != nil || s.reuse.id != 0 {
+			t.Fatal("热连接不应发送心跳")
+		}
+		time.Sleep(16 * time.Second)
+		s.idleSince = time.Now() // 模拟 min-idle-session 延长保留时间。
+		s.peerVersion.Store(1)
+		if err := s.nodexCheck(t.Context()); err != nil || s.reuse.id != 0 {
+			t.Fatal("旧协议不支持主动心跳")
+		}
+		s.peerVersion.Store(2)
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() { done <- s.nodexCheck(t.Context()) }()
+		synctest.Wait()
+		s.nodexHeartResponse(0)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("迟到的心跳响应错误放行")
+		}
+		time.Sleep(420 * time.Millisecond)
+		s.nodexHeartResponse(1)
+		if err := <-done; err != nil || s.reuse.suspect || s.reuse.probeWindow() != 1500*time.Millisecond {
+			t.Fatalf("未按弱网 RTT 调整等待窗口: %v %v", err, s.reuse.probeWindow())
+		}
+		s.reuse.suspect = true
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { done <- s.nodexCheck(ctx) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || !s.reuse.suspect || s.IsClosed() {
+			t.Fatalf("等待者取消不应触发重连: %v", err)
+		}
+	})
+}
+
+func TestNodexRecoveryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate nodexRecovery
+		lifetime, stop := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		var active atomic.Int32
+		for i := 0; i < 256; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, err := gate.enter(t.Context(), lifetime, true)
+				if err != nil {
+					return
+				}
+				if !ok {
+					t.Error("补拨未限流")
+					return
+				}
+				active.Add(1)
+				<-lifetime.Done()
+				gate.leave(lifetime.Err(), t.Context(), lifetime)
+			}()
+		}
+		synctest.Wait()
+		if got := active.Load(); got != nodexMaxRecovery {
+			t.Fatalf("补拨在途数 %d", got)
+		}
+		stop()
+		wg.Wait()
+		for i := 0; i < 8; i++ {
+			start := time.Now()
+			if ok, err := gate.enter(t.Context(), t.Context(), true); !ok || err != nil {
+				t.Fatal(err)
+			}
+			delay := time.Since(start)
+			if i > 0 && (delay < 125*time.Millisecond || delay > 2*time.Second) {
+				t.Fatalf("故障退避超出范围 %v", delay)
+			}
+			gate.leave(io.ErrClosedPipe, t.Context(), t.Context())
+		}
+		time.Sleep(6 * time.Second)
+		if ok, err := gate.enter(t.Context(), t.Context(), false); ok || err != nil {
+			t.Fatal("长时间无故障仍限制正常建连")
+		}
+	})
+}
+
+func nodexTestClient(t *testing.T, dial func(context.Context) (net.Conn, error)) *Client {
+	t.Helper()
+	var factory atomic.Pointer[padding.PaddingFactory]
+	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &factory)
+	c := NewClient(t.Context(), dial, &factory, "nodex-test", 0, 0, 0, false)
+	t.Cleanup(func() {
+		c.Close()
+		// 空闲清理协程的默认检查间隔为 30 秒。
+		time.Sleep(31 * time.Second)
+	})
+	return c
+}
+
+func TestNodexFallbackOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		c := nodexTestClient(t, func(context.Context) (net.Conn, error) {
+			calls++
+			return nil, io.ErrUnexpectedEOF
+		})
+		s, peer := nodexTestPeer(t)
+		s.reuse.suspect = true
+		s.reuse.rtt = time.Second
+		c.nodexPark(s, time.Now())
+		go func() {
+			// 两次写入均阻塞 1 秒，必须计入同一轮时间而非额外等待。
+			for i := 0; i < 2; i++ {
+				time.Sleep(time.Second)
+				_, _ = io.CopyN(io.Discard, peer, 7)
+			}
+		}()
+		start := time.Now()
+		conn, err := c.CreateStream(t.Context())
+		var exhausted interface{ NodexAnyTLSRetryExhausted() }
+		if conn != nil || !errors.As(err, &exhausted) || !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 || !s.IsClosed() || time.Since(start) != 3*time.Second {
+			t.Fatalf("补拨预算异常，拨号 %d 次，耗时 %v: %v", calls, time.Since(start), err)
+		}
+		// 已有限流时的主动取消不能清除退避，也不能再次拨号。
+		next := c.recovery.next
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		_, err = c.CreateStream(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 1 || !c.recovery.next.Equal(next) {
+			t.Fatalf("等待退避期间的取消破坏了恢复节奏: %v", err)
+		}
+		_, err = c.CreateStream(t.Context())
+		if errors.As(err, &exhausted) || !errors.Is(err, io.ErrUnexpectedEOF) || calls != 2 {
+			t.Fatalf("普通请求错误消耗了备用 IP 预算: %v", err)
+		}
+	})
+}
+
+func TestNodexAbortPendingDial(t *testing.T) {
+	for _, phase := range []string{"dial", "address"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				defer b.Close()
+				defer a.Close()
+				c := nodexTestClient(t, func(ctx context.Context) (net.Conn, error) {
+					if phase == "dial" {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return a, nil
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := c.nodexDial(ctx, func(conn net.Conn) error {
+						_, err := conn.Write([]byte("test.invalid"))
+						return err
+					}, true)
+					done <- err
+				}()
+				synctest.Wait()
+				if phase == "dial" {
+					c.Close()
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				if len(done) != 1 || <-done == nil || len(c.recovery.slots) != 0 {
+					t.Fatal("取消后仍阻塞在建连或目标地址写入")
+				}
+			})
+		})
+	}
+}
+
+func TestNodexCheckBeforeReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := nodexTestClient(t, func(context.Context) (net.Conn, error) {
+			t.Error("有可用会话时不应补拨")
+			return nil, io.EOF
+		})
+		s, peer := nodexTestPeer(t)
+		go io.Copy(io.Discard, peer)
+		s.seq = 2
+		s.streamId.Store(1)
+		c.nodexPark(s, time.Now())
+		st, err := c.CreateStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.nodexConfirmStream(2)
+		time.Sleep(4 * time.Second)
+		if s.IsClosed() || st.(*Stream).dieErr.Load() != nil {
+			t.Fatal("确认后仅因业务没有响应就终止了流")
+		}
+		st.Close()
+		if !s.reuse.suspect {
+			t.Fatal("确认后长期无数据且主动放弃的流需要重新验证")
+		}
+		healthy, _ := nodexTestPeer(t)
+		healthy.seq = 1
+		c.nodexPark(healthy, time.Now())
+		if c.getIdleSession() != healthy {
+			t.Fatal("待验证会话排在健康会话之前")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := c.CreateStream(ctx); done <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || c.getIdleSession() != s || s.IsClosed() || !s.reuse.suspect {
+			t.Fatalf("等待心跳时取消应保留待验证连接: %v", err)
+		}
+	})
+}
+
+// 模拟整批空闲连接的回程中断，覆盖会话借出、探测和补拨。
+// 并发补拨上限为 4，已取消的排队请求不应触发拨号。
+func TestNodexPoolOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const total = 256
+		var dials atomic.Int32
+		c := nodexTestClient(t, func(ctx context.Context) (net.Conn, error) {
+			dials.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		for i := 0; i < total; i++ {
+			s, peer := nodexTestPeer(t)
+			s.seq = uint64(i + 1)
+			c.nodexPark(s, time.Now().Add(-time.Minute))
+			go io.Copy(io.Discard, peer)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Add(total)
+		for i := 0; i < total; i++ {
+			go func() {
+				defer wg.Done()
+				conn, err := c.CreateStream(ctx)
+				if conn != nil || !errors.Is(err, context.Canceled) {
+					t.Errorf("取消批量恢复后返回了连接或意外错误: %v", err)
+				}
+			}()
+		}
+		synctest.Wait()
+		time.Sleep(1400 * time.Millisecond)
+		if dials.Load() != 0 {
+			t.Fatal("心跳宽限未结束就开始补拨")
+		}
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if dials.Load() != nodexMaxRecovery {
+			t.Fatalf("实际发起了 %d 次补拨", dials.Load())
+		}
+		cancel()
+		wg.Wait()
+		time.Sleep(10 * time.Second)
+		if dials.Load() != nodexMaxRecovery || len(c.recovery.slots) != 0 || c.recovery.failures != 0 {
+			t.Fatal("主动取消后仍在重连、未释放名额或误记为线路故障")
+		}
+	})
+}
