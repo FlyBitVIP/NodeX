@@ -1,0 +1,2282 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+import SwiftUI
+
+/// 原生 macOS 客户端的核心状态。直接通过 NodexApple 的原生内核控制器
+/// 轮询 `core.snapshot` 并下发命令，不经过 JavaScript 层。
+@MainActor
+final class CoreStore: ObservableObject {
+  static let shared = CoreStore()
+
+  @Published private(set) var snapshot: NativeCoreSnapshot?
+  @Published private(set) var profiles: [NativeStoredProfile] = []
+  @Published private(set) var storedActiveProfileId: String?
+  @Published private(set) var todayTraffic: Int64?
+  @Published private(set) var systemProxyPreference = true
+  @Published private(set) var tunPreference = false
+  @Published private(set) var startupEnabled = false
+  @Published private(set) var startupRequiresApproval = false
+  @Published private(set) var busy = false
+  @Published private(set) var toast: String?
+  @Published private(set) var toastIsSticky = false
+  @Published private(set) var problem: String?
+  @Published private(set) var lastObservedAt: Date?
+  @Published private(set) var connections: [NativeConnectionRecord] = []
+  @Published private(set) var connectionsError: String?
+  @Published private(set) var logs: [NativeLogRecord] = []
+  @Published private(set) var logsError: String?
+  @Published private(set) var statistics: NativeTrafficResult?
+  @Published private(set) var statisticsError: String?
+  /// 当前订阅配置中的规则列表与运行中命中/停用状态（规则页使用）。
+  @Published private(set) var configRules: [NativeConfigRule] = []
+  @Published private(set) var liveRuleHits: [NativeRuleHit] = []
+  @Published private(set) var rulesError: String?
+  /// 本机保存的停用规则序号：profileId → Set<index>。只由规则页实时切换或内核实际状态更新。
+  @Published private(set) var disabledRulesByProfile: [String: Set<Int>] = [:]
+  /// 原生本地自定义规则（配置规则分页），按 profileId 保存。
+  @Published private(set) var customRulesByProfile: [String: [NativeCustomRule]] = [:]
+  /// 菜单「添加规则…」带入的上下文；RulesView 消费后打开预填编辑器。
+  @Published private(set) var ruleDraftRequest: RuleDraftContext?
+  /// 原生链式节点（按订阅归属）与最近一次配置编译时的不可用原因。
+  @Published private(set) var proxyChainsByProfile: [String: [NativeProxyChain]] = [:]
+  @Published private(set) var chainCompileIssues: [String: String] = [:]
+  private let proxyChainsKey = "nodex.native.proxy-chains.v1"
+  private var quickAddAppName: String?
+  private var quickAddAppPath: String?
+  private var quickAddBundleId: String?
+  private var lastForegroundAppName: String?
+  private var lastForegroundAppPath: String?
+  private var lastForegroundBundleId: String?
+  private var configRulesKey: String?
+  private let disabledRulesKey = "nodex.native.disabled-rules.v1"
+  private let customRulesKey = "nodex.native.custom-rules.v1"
+  /// 未连接时的离线节点预览（由原生 Swift 解析已保存配置得到，仅用于展示与预选）。
+  @Published private(set) var offlinePreview: OfflinePreview?
+  /// 离线预选：profileId → (策略组名 → 节点名)。连接时作为 core.start 的 selections 下发。
+  @Published private(set) var offlineSelections: [String: [String: String]] = [:]
+  @Published private(set) var refreshingProfileId: String?
+  /// 订阅定时更新设置与状态（原生 UserDefaults，默认开启、间隔 6 小时）。
+  @Published private(set) var autoUpdateEnabled = true
+  @Published private(set) var autoUpdateIntervalHours = 6
+  @Published private(set) var autoUpdateRunning = false
+  @Published private(set) var autoUpdateLastRun: Date?
+  @Published private(set) var autoUpdateSummary: String?
+  /// 原生进程实时物理内存与自动内存保护状态。
+  @Published private(set) var nativeFootprintBytes: UInt64?
+  @Published private(set) var memoryGuardEnabled = true
+  @Published private(set) var memoryGuardLastAction: String?
+  /// 浏览器自动化授权状态（bundleId → allowed / denied）；拒绝后不再自动触发 osascript 请求。
+  @Published private(set) var browserAutomationStates: [String: String] = [:]
+  @Published private(set) var browserPermissionNotice: String?
+  private let browserAutomationStatesKey = "nodex.native.browser-automation.v1"
+  /// 节点延迟测试设置、缓存结果与批量进度。
+  @Published private(set) var latencyTestURL = NodeLatencyDefaults.url
+  @Published private(set) var latencyTestTimeoutMs = NodeLatencyDefaults.timeoutMs
+  @Published private(set) var nodeLatenciesByProfile: [String: [String: NativeNodeLatency]] = [:]
+  @Published private(set) var latencyTestingNodes: Set<String> = []
+  @Published private(set) var latencyBatchRunning = false
+  @Published private(set) var latencyBatchDone = 0
+  @Published private(set) var latencyBatchTotal = 0
+  private let nodeTestSettingsKey = "nodex.native.node-test.v1"
+  private let nodeLatencyCacheKey = "nodex.native.node-latency.v1"
+  private var memoryGuardTask: Task<Void, Never>?
+  private let memoryGuardEnabledKey = "nodex.native.memory-guard.enabled"
+  private let memorySoftLimitBytes: UInt64 = 180 * 1024 * 1024
+  private let memoryHardLimitBytes: UInt64 = 300 * 1024 * 1024
+  /// 界面交互状态：主窗口可见或菜单面板打开时才高频轮询与刷新明细页，降低后台 CPU/耗电。
+  @Published private(set) var isMainWindowVisible = true
+  @Published private(set) var isMenuPanelOpen = false
+  var isInteractive: Bool { isMainWindowVisible || isMenuPanelOpen }
+  private var offlinePreviewKey: String?
+  private let offlineSelectionsKey = "nodex.native.offline-selections.v1"
+
+  private let vpn = NodexVPNController.shared
+  private let store = NodexSecureStore()
+  private let clientStateKey = "nodex.client.v1"
+  private let desktopNetworkKey = "nodex.desktop-network.v1"
+  private var pollTask: Task<Void, Never>?
+  private var autoUpdateTask: Task<Void, Never>?
+  private var toastTask: Task<Void, Never>?
+  private let autoUpdateEnabledKey = "nodex.native.auto-update.enabled"
+  private let autoUpdateIntervalKey = "nodex.native.auto-update.intervalHours"
+  private let autoUpdateLastByProfileKey = "nodex.native.auto-update.lastByProfile.v1"
+  private let autoUpdateLastRunKey = "nodex.native.auto-update.lastRun.v1"
+  private var autoUpdateLastByProfile: [String: Double] = [:]
+  private var trafficFetchedAt: Date?
+  private var trafficProfileId: String?
+
+  private init() {
+    loadProfiles()
+    loadOfflineSelections()
+    loadDisabledRules()
+    loadCustomRules()
+    loadProxyChains()
+    loadDesktopNetworkPreferences()
+    loadAutoUpdateSettings()
+    if UserDefaults.standard.object(forKey: memoryGuardEnabledKey) != nil {
+      memoryGuardEnabled = UserDefaults.standard.bool(forKey: memoryGuardEnabledKey)
+    }
+    if let data = UserDefaults.standard.data(forKey: browserAutomationStatesKey),
+       let decoded = try? JSONDecoder().decode([String: String].self, from: data) { browserAutomationStates = decoded }
+    if let saved = UserDefaults.standard.dictionary(forKey: nodeTestSettingsKey) as? [String: Any] {
+      if let url = saved["url"] as? String, !url.isEmpty { latencyTestURL = url }
+      if let timeout = saved["timeoutMs"] as? Int, NodeLatencyDefaults.timeoutRange.contains(timeout) { latencyTestTimeoutMs = timeout }
+    }
+    if let data = UserDefaults.standard.data(forKey: nodeLatencyCacheKey),
+       let decoded = try? JSONDecoder().decode([String: [String: NativeNodeLatency]].self, from: data) { nodeLatenciesByProfile = decoded }
+    refreshStartup()
+  }
+
+  deinit {
+    pollTask?.cancel()
+    autoUpdateTask?.cancel()
+    memoryGuardTask?.cancel()
+    toastTask?.cancel()
+  }
+
+  // MARK: - 轮询
+
+  func startPolling() {
+    guard pollTask == nil else { return }
+    pollTask = Task { [weak self] in
+      await self?.pollLoop()
+    }
+    if autoUpdateTask == nil {
+      autoUpdateTask = Task { [weak self] in
+        await self?.autoUpdateLoop()
+      }
+    }
+    if memoryGuardTask == nil {
+      memoryGuardTask = Task { [weak self] in
+        await self?.memoryGuardLoop()
+      }
+    }
+  }
+
+  // MARK: - 实时内存监测与保护（类似小火箭：高占用时释放连接/缓存）
+
+  private static func currentPhysFootprint() -> UInt64? {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+      }
+    }
+    return result == KERN_SUCCESS ? UInt64(info.phys_footprint) : nil
+  }
+
+  private func memoryGuardLoop() async {
+    while !Task.isCancelled {
+      let footprint = Self.currentPhysFootprint()
+      if let footprint { nativeFootprintBytes = footprint }
+      if let footprint, footprint >= memorySoftLimitBytes {
+        await runMemoryGuard(footprint: footprint)
+      }
+      do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break }
+    }
+  }
+
+  func setMemoryGuardEnabled(_ enabled: Bool) {
+    memoryGuardEnabled = enabled
+    UserDefaults.standard.set(enabled, forKey: memoryGuardEnabledKey)
+  }
+
+  private func runMemoryGuard(footprint: UInt64) async {
+    guard memoryGuardEnabled else { return }
+    let hadCaches = !connections.isEmpty || !logs.isEmpty || statistics != nil || !liveRuleHits.isEmpty
+    clearTransientCaches()
+    if footprint < memoryHardLimitBytes {
+      if hadCaches { memoryGuardLastAction = "内存占用偏高，已清理明细缓存" }
+      return
+    }
+    guard isRunning, !busy, !autoUpdateRunning else { return }
+    guard let instance = snapshot?.instanceId, !instance.isEmpty else { return }
+    await refreshConnections()
+    guard !connections.isEmpty else {
+      memoryGuardLastAction = "内存占用偏高（\(nodexBytes(Int64(footprint)))），当前无可断开的连接"
+      return
+    }
+    // 优先关闭开始时间最早的连接，每轮最多 8 条，保留最新连接；若仍偏高下一轮继续。
+    let ordered = connections.sorted { ($0.startedAt ?? "") < ($1.startedAt ?? "") }
+    var closed = 0
+    for victim in ordered.prefix(8) {
+      do {
+        _ = try await vpn.request("core.closeConnection", ["id": victim.id, "instanceId": instance])
+        closed += 1
+      } catch {
+        break
+      }
+    }
+    if closed > 0 {
+      await refreshConnections()
+      await refreshSnapshot()
+      let message = "内存占用偏高（\(nodexBytes(Int64(footprint)))），已自动断开 \(closed) 条较早的连接"
+      memoryGuardLastAction = message
+      flash(message)
+    }
+  }
+
+  /// 菜单面板打开时立即刷新一次，避免等待下一次轮询。
+  func refreshNow() {
+    Task {
+      await refreshSnapshot()
+      await refreshTodayTrafficIfNeeded()
+    }
+  }
+
+  private func pollLoop() async {
+    while !Task.isCancelled {
+      await refreshSnapshot()
+      await refreshTodayTrafficIfNeeded()
+      let active = isRunning || snapshot?.isChanging == true
+      let fast = isInteractive
+      // 运行中：可见 1s / 后台 3s；停止：可见 3s / 后台 10s。
+      let nanoseconds: UInt64 = active ? (fast ? 1_000_000_000 : 3_000_000_000) : (fast ? 3_000_000_000 : 10_000_000_000)
+      do { try await Task.sleep(nanoseconds: nanoseconds) } catch { break }
+    }
+  }
+
+  func setMainWindowVisible(_ visible: Bool) {
+    if isMainWindowVisible != visible {
+      isMainWindowVisible = visible
+      // 主窗口隐藏时释放连接/日志/统计明细缓存，恢复可见后各页任务会重新拉取。
+      if !visible, !isMenuPanelOpen { clearTransientCaches() }
+    }
+  }
+
+  /// 释放明细类缓存（连接、日志、统计、命中步骤等），不保留大数组常驻内存。
+  func clearTransientCaches() {
+    if !connections.isEmpty { connections = [] }
+    if connectionsError != nil { connectionsError = nil }
+    if !logs.isEmpty { logs = [] }
+    if logsError != nil { logsError = nil }
+    if statistics != nil { statistics = nil }
+    if statisticsError != nil { statisticsError = nil }
+    if !liveRuleHits.isEmpty { liveRuleHits = [] }
+  }
+
+  func clearConnectionsCache() { if !connections.isEmpty { connections = [] }; if connectionsError != nil { connectionsError = nil } }
+  func clearLogsCache() { if !logs.isEmpty { logs = [] }; if logsError != nil { logsError = nil } }
+  func clearStatisticsCache() { if statistics != nil { statistics = nil }; if statisticsError != nil { statisticsError = nil } }
+
+  func setMenuPanelOpen(_ open: Bool) {
+    if isMenuPanelOpen != open { isMenuPanelOpen = open }
+  }
+
+  private func refreshSnapshot() async {
+    do {
+      let raw = try await vpn.snapshot(["omitConnections": true])
+      guard let dictionary = raw as? [String: Any] else { return }
+      let data = try JSONSerialization.data(withJSONObject: dictionary)
+      let decoded = try JSONDecoder().decode(NativeCoreSnapshot.self, from: data)
+      snapshot = decoded
+      lastObservedAt = Date()
+      if observationProblem != nil { observationProblem = nil }
+    } catch {
+      observationProblem = describe(error)
+    }
+  }
+
+  @Published private(set) var observationProblem: String?
+
+  private func refreshTodayTrafficIfNeeded() async {
+    guard let profile = activeProfile else {
+      todayTraffic = nil
+      return
+    }
+    let now = Date()
+    if trafficProfileId == profile.id, let fetched = trafficFetchedAt, now.timeIntervalSince(fetched) < 15 {
+      return
+    }
+    trafficProfileId = profile.id
+    trafficFetchedAt = now
+    do {
+      let raw = try await vpn.traffic("traffic.get", ["profileIds": [profile.id]])
+      guard let dictionary = raw as? [String: Any] else { return }
+      let data = try JSONSerialization.data(withJSONObject: dictionary)
+      let result = try JSONDecoder().decode(NativeTrafficResult.self, from: data)
+      let today = result.today ?? nodexTodayKey()
+      let row = (result.rows ?? []).first { $0.date == today }
+      todayTraffic = row.map { ($0.upload ?? 0) + ($0.download ?? 0) }
+    } catch {
+      // 流量统计失败不影响连接与速率显示，保留上一次读数。
+    }
+  }
+
+  // MARK: - 本地配置
+
+  private func loadProfiles() {
+    do {
+      guard let value = try store.read(clientStateKey), JSONSerialization.isValidJSONObject(value) else {
+        profiles = []
+        return
+      }
+      let data = try JSONSerialization.data(withJSONObject: value)
+      let stored = try JSONDecoder().decode(NativeStoredClient.self, from: data)
+      profiles = stored.profiles ?? []
+      storedActiveProfileId = stored.activeProfileId ?? profiles.first?.id
+    } catch {
+      profiles = []
+      problem = "读取本地订阅配置失败：\(describe(error))"
+    }
+  }
+
+  private func loadDesktopNetworkPreferences() {
+    do {
+      if let raw = try store.read(desktopNetworkKey) as? [String: Any] {
+        if let systemProxy = raw["systemProxy"] as? Bool { systemProxyPreference = systemProxy }
+        if let tun = raw["tun"] as? Bool { tunPreference = tun }
+      }
+    } catch {
+      // 读取失败时沿用 macOS 默认预选：系统代理开、虚拟网卡关。
+    }
+  }
+
+  private func persistDesktopNetworkPreferences() {
+    do {
+      try store.write(desktopNetworkKey, value: ["version": 1, "systemProxy": systemProxyPreference, "tun": tunPreference])
+    } catch {
+      flash("保存网络开关偏好失败：\(describe(error))")
+    }
+  }
+
+  /// 将当前机场写回旧客户端共用的持久化记录，保持两个版本对「当前配置」的认知一致。
+  private func persistActiveProfile(_ id: String) {
+    do {
+      guard var raw = try store.read(clientStateKey) as? [String: Any] else { return }
+      raw["activeProfileId"] = id
+      try store.write(clientStateKey, value: raw)
+    } catch {
+      // 持久化失败不阻止本次切换，内存状态仍以本次选择为准。
+    }
+  }
+
+  // MARK: - 派生状态
+
+  var isRunning: Bool { snapshot?.state == "running" }
+  var isChanging: Bool { snapshot?.state == "starting" || snapshot?.state == "stopping" }
+  var state: String { snapshot?.state ?? "stopped" }
+  var mode: String { snapshot?.mode ?? "rule" }
+  var groups: [NativeProxyGroup] { snapshot?.groupList ?? [] }
+
+  var activeProfile: NativeStoredProfile? {
+    if let runningId = snapshot?.profileId, let running = profiles.first(where: { $0.id == runningId }) {
+      return running
+    }
+    return profiles.first(where: { $0.id == storedActiveProfileId }) ?? profiles.first
+  }
+
+  var activeProfileId: String? { activeProfile?.id }
+  var airportName: String { activeProfile?.name ?? "未选择配置" }
+
+  /// 当前用于展示与选择的策略组：优先订阅提供的策略组，跳过内置 GLOBAL。
+  var defaultGroup: NativeProxyGroup? {
+    groups.first { ($0.source ?? "subscription") != "internal" && $0.name != "GLOBAL" }
+      ?? groups.first { $0.name != "GLOBAL" }
+      ?? groups.first
+  }
+
+  var selectionSummary: String {
+    guard let profile = activeProfile else { return "未选择配置" }
+    if mode == "direct" { return "\(profile.name) › 直连" }
+    guard isRunning || !groups.isEmpty else { return "\(profile.name) › 未连接" }
+    if mode == "global", let global = groups.first(where: { $0.name == "GLOBAL" }) {
+      return "\(profile.name) › GLOBAL › \(global.displayedNow)"
+    }
+    guard let group = defaultGroup else { return "\(profile.name) › 无策略组" }
+    return "\(profile.name) › \(group.name) › \(group.displayedNow)"
+  }
+
+  var statusText: String {
+    if busy || isChanging { return "处理中…" }
+    switch state {
+    case "running": return "已连接"
+    case "error": return "启动失败"
+    default: return "未连接"
+    }
+  }
+
+  var powerTitle: String { isRunning || state == "starting" ? "停止" : "启动" }
+
+  var powerEnabled: Bool {
+    if busy || isChanging { return false }
+    if isRunning { return true }
+    return activeProfile != nil
+  }
+
+  var canSwitchMode: Bool { !busy && !isChanging && snapshot != nil }
+
+  /// 运行中显示内核实际状态；停止时显示下次连接会应用的偏好。
+  var desktopSystemProxyEnabled: Bool { isRunning ? (snapshot?.systemProxy ?? false) : systemProxyPreference }
+  var desktopTunEnabled: Bool { isRunning ? (snapshot?.tun ?? false) : tunPreference }
+  var canToggleDesktopNetwork: Bool { !busy && !isChanging && snapshot != nil }
+
+  // MARK: - 文本
+
+  var uploadRateText: String { isRunning ? nodexBytes(snapshot?.up ?? 0, suffix: "/s") : "—" }
+  var downloadRateText: String { isRunning ? nodexBytes(snapshot?.down ?? 0, suffix: "/s") : "—" }
+  /// 菜单面板里的「实时速率」一项同时展示上传与下载，共用一个显示开关。
+  var rateSummaryText: String { "↑ \(uploadRateText)    ↓ \(downloadRateText)" }
+
+  var todayTrafficText: String { todayTraffic.map { nodexBytes($0) } ?? "—" }
+
+  var subscriptionUsageText: String {
+    guard let profile = activeProfile else { return "—" }
+    return usageDetail(for: profile) ?? "—"
+  }
+
+  /// 订阅/机场返回的用量与到期信息，仅展示已获取到的字段。
+  func usageDetail(for profile: NativeStoredProfile) -> String? {
+    var parts: [String] = []
+    if let upload = profile.upload, let download = profile.download, upload >= 0, download >= 0 {
+      parts.append("已用 \(nodexBytes(upload + download))")
+    }
+    if let total = profile.total, total > 0 {
+      parts.append("总量 \(nodexBytes(total))")
+    }
+    if let expiry = nodexExpiry(profile.expire) {
+      parts.append("到期 \(expiry)")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " / ")
+  }
+
+  var policyGroupText: String {
+    if mode == "direct" { return "直连（不使用策略组）" }
+    if mode == "global", let global = groups.first(where: { $0.name == "GLOBAL" }), !global.displayedNow.isEmpty {
+      return "GLOBAL → \(global.displayedNow)"
+    }
+    guard isRunning || !groups.isEmpty, let group = defaultGroup else { return "—" }
+    return "\(group.name) → \(group.displayedNow)"
+  }
+
+  var activeConnectionsText: String {
+    guard isRunning else { return "—" }
+    return "\(snapshot?.recordCounts?.connections ?? 0)"
+  }
+
+  var localPortsText: String {
+    guard isRunning, let ports = snapshot?.ports else { return "—" }
+    var parts: [String] = []
+    if let mixed = ports.mixed, mixed > 0 { parts.append("Mixed \(mixed)") }
+    if let http = ports.http, http > 0 { parts.append("HTTP \(http)") }
+    if let socks = ports.socks, socks > 0 { parts.append("SOCKS \(socks)") }
+    return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+  }
+
+  var memoryRuntimeText: String {
+    guard isRunning, let snapshot else { return "—" }
+    return "\(nodexBytes(snapshot.memory)) / \(nodexElapsed(snapshot.startedAt))"
+  }
+
+  /// 一键复制的终端代理命令。仅在已连接且未开启 TUN 时可用。
+  var terminalCommand: String? {
+    guard isRunning, snapshot?.tun != true, let ports = snapshot?.ports else { return nil }
+    let mixed = ports.mixed ?? 0
+    let httpPort = (ports.http ?? 0) > 0 ? ports.http ?? 0 : mixed
+    let socksPort = (ports.socks ?? 0) > 0 ? ports.socks ?? 0 : mixed
+    guard httpPort > 0, socksPort > 0 else { return nil }
+    return "export http_proxy=http://127.0.0.1:\(httpPort) https_proxy=http://127.0.0.1:\(httpPort) all_proxy=socks5://127.0.0.1:\(socksPort)"
+  }
+
+  var showsTerminalCommand: Bool { isRunning && snapshot?.tun != true }
+
+  // MARK: - 命令
+
+  func togglePower() {
+    guard powerEnabled else { return }
+    Task {
+      if isRunning { await stopCore() } else { await startCore(profile: activeProfile, switching: false) }
+    }
+  }
+
+  @discardableResult
+  private func startCore(profile: NativeStoredProfile?, switching: Bool) async -> Bool {
+    guard let profile else {
+      flash("请先在主窗口中导入或选择配置")
+      return false
+    }
+    guard !busy else {
+      flash("正在处理其他操作，请稍后重试连接")
+      return false
+    }
+    busy = true
+    defer { busy = false }
+    do {
+      let switchingRunning = switching && (isRunning || isChanging)
+      let ruleConfig = NativeCustomRuleConfig.applying(customRules: customRulesByProfile[profile.id] ?? [], to: profile.config)
+      let chainCompiled = NativeProxyChainCompiler.compile(
+        chains: proxyChainsByProfile[profile.id] ?? [], ownerProfileId: profile.id,
+        profiles: profiles, chainsByProfile: proxyChainsByProfile, config: ruleConfig
+      )
+      chainCompileIssues = chainCompiled.failures
+      let effectiveConfig = chainCompiled.config
+      var payload: [String: Any] = [
+        "config": effectiveConfig,
+        "revision": profile.revision,
+        "profileId": profile.id,
+        "confirmReconnect": switchingRunning,
+      ]
+      let savedSelections = offlineSelections[profile.id] ?? [:]
+      if !savedSelections.isEmpty { payload["selections"] = savedSelections }
+      let disabledIndices = Array(disabledRulesByProfile[profile.id] ?? []).sorted()
+      if !disabledIndices.isEmpty { payload["disabledRuleIndices"] = disabledIndices }
+      if switchingRunning { payload["switchProfile"] = true }
+      do {
+        _ = try await vpn.start(payload)
+      } catch {
+        // 若旧的停用序号与当前最终规则不再对齐（例如订阅规则顺序变化），清空本机停用记录后重试一次。
+        let message = describe(error)
+        if !disabledIndices.isEmpty, message.contains("规则") || message.contains("rule") {
+          disabledRulesByProfile.removeValue(forKey: profile.id)
+          persistDisabledRules()
+          payload.removeValue(forKey: "disabledRuleIndices")
+          _ = try await vpn.start(payload)
+        } else {
+          throw error
+        }
+      }
+      await refreshSnapshot()
+      trafficFetchedAt = nil
+      await applyDesktopNetworkPreferences()
+      return isRunning && snapshot?.profileId == profile.id
+    } catch {
+      flash("启动失败：\(describe(error))")
+      await refreshSnapshot()
+      return false
+    }
+  }
+
+  private func stopCore() async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      _ = try await vpn.stop()
+      await refreshSnapshot()
+      clearTransientCaches()
+    } catch {
+      flash("停止失败：\(describe(error))")
+    }
+  }
+
+  func setMode(_ mode: String) {
+    guard canSwitchMode else { return }
+    Task {
+      busy = true
+      defer { busy = false }
+      do {
+        var payload: [String: Any] = ["mode": mode]
+        if let revision = snapshot?.revision, !revision.isEmpty { payload["expectedRevision"] = revision }
+        if isRunning, let instance = snapshot?.instanceId, !instance.isEmpty { payload["expectedInstanceId"] = instance }
+        if let profile = snapshot?.profileId, !profile.isEmpty { payload["expectedProfileId"] = profile }
+        _ = try await vpn.request("core.mode", payload)
+        await refreshSnapshot()
+      } catch {
+        flash("切换出站模式失败：\(describe(error))")
+        await refreshSnapshot()
+      }
+    }
+  }
+
+  func selectNode(group: String, node: String) {
+    guard !busy else { return }
+    Task {
+      busy = true
+      defer { busy = false }
+      do {
+        var payload: [String: Any] = ["group": group, "name": node]
+        if let revision = snapshot?.revision, !revision.isEmpty { payload["expectedRevision"] = revision }
+        if let instance = snapshot?.instanceId, !instance.isEmpty { payload["expectedInstanceId"] = instance }
+        if let profile = snapshot?.profileId, !profile.isEmpty { payload["expectedProfileId"] = profile }
+        _ = try await vpn.request("core.select", payload)
+        await refreshSnapshot()
+        if let profileId = snapshot?.profileId ?? activeProfileId {
+          rememberLiveSelection(profileId: profileId, group: group, node: node)
+        }
+        flash("已切换到 \(node)")
+      } catch {
+        flash("切换节点失败：\(describe(error))")
+        await refreshSnapshot()
+      }
+    }
+  }
+
+  /// 在三级菜单的第一级选择其他机场：更新当前配置并按需要重启内核，让拓扑跟随新机场。
+  func activateProfile(_ id: String) {
+    guard !autoUpdateRunning else { flash("正在更新订阅，请稍后再切换配置"); return }
+    guard !busy, let profile = profiles.first(where: { $0.id == id }) else { return }
+    if activeProfileId == id, isRunning { return }
+    storedActiveProfileId = id
+    persistActiveProfile(id)
+    trafficFetchedAt = nil
+    offlinePreviewKey = nil
+    offlinePreview = nil
+    ensureOfflinePreview()
+    Task {
+      await startCore(profile: profile, switching: true)
+    }
+  }
+
+  func setSystemProxy(_ enabled: Bool) {
+    Task { await applyDesktopSwitch(systemProxy: true, enabled: enabled) }
+  }
+
+  func setTun(_ enabled: Bool) {
+    Task { await applyDesktopSwitch(systemProxy: false, enabled: enabled) }
+  }
+
+  /// 启动内核后按偏好恢复系统代理与虚拟网卡；失败时保留已启动的本地代理并明确提示。
+  private func applyDesktopNetworkPreferences() async {
+    guard isRunning else { return }
+    let targets: [(systemProxy: Bool, enabled: Bool)] = [
+      (true, systemProxyPreference),
+      (false, tunPreference),
+    ]
+    var failures: [String] = []
+    for target in targets {
+      let actual = target.systemProxy ? (snapshot?.systemProxy ?? false) : (snapshot?.tun ?? false)
+      if actual == target.enabled { continue }
+      let title = target.systemProxy ? "系统代理" : "虚拟网卡"
+      do {
+        _ = try await vpn.request(target.systemProxy ? "core.systemProxy" : "core.tun", ["enabled": target.enabled])
+        await refreshSnapshot()
+        let confirmed = target.systemProxy ? (snapshot?.systemProxy ?? false) : (snapshot?.tun ?? false)
+        if confirmed != target.enabled { failures.append("\(title)未确认生效") }
+      } catch {
+        failures.append("\(title)：\(friendlyNetworkError(describe(error)))")
+        await refreshSnapshot()
+      }
+    }
+    if !failures.isEmpty {
+      flash("已连接，但" + failures.joined(separator: "；"))
+    }
+  }
+
+  private func applyDesktopSwitch(systemProxy: Bool, enabled: Bool) async {
+    guard !busy, !isChanging else { return }
+    let title = systemProxy ? "系统代理" : "虚拟网卡"
+    busy = true
+    defer { busy = false }
+    if isRunning {
+      do {
+        _ = try await vpn.request(systemProxy ? "core.systemProxy" : "core.tun", ["enabled": enabled])
+        await refreshSnapshot()
+        let confirmed = systemProxy ? (snapshot?.systemProxy ?? false) : (snapshot?.tun ?? false)
+        guard confirmed == enabled else {
+          flash("\(title)未确认生效，请查看内核错误后重试")
+          return
+        }
+        saveDesktopPreference(systemProxy: systemProxy, enabled: enabled)
+        flash("\(title)已\(enabled ? "开启" : "关闭")")
+      } catch {
+        flash("\(title)\(enabled ? "开启" : "关闭")失败：\(friendlyNetworkError(describe(error)))")
+        await refreshSnapshot()
+      }
+    } else {
+      saveDesktopPreference(systemProxy: systemProxy, enabled: enabled)
+      flash("\(title)已设为：连接时\(enabled ? "自动开启" : "不开启")")
+    }
+  }
+
+  private func friendlyNetworkError(_ raw: String) -> String {
+    if raw.contains("签名") || raw.contains("证书") || raw.contains("助手") || raw.contains("signature") || raw.contains("helper") {
+      return raw + "（未签名自用构建无法安装需发布证书签名的特权助手；可先使用「复制终端代理命令」）"
+    }
+    return raw
+  }
+
+  private func saveDesktopPreference(systemProxy: Bool, enabled: Bool) {
+    if systemProxy { systemProxyPreference = enabled } else { tunPreference = enabled }
+    persistDesktopNetworkPreferences()
+  }
+
+  // MARK: - 订阅导入、刷新与自动连接（纯原生实现，不改共享代码）
+
+  /// 下载订阅链接并导入为新配置，或更新 URL 相同的已有配置；写回旧客户端共用的持久化记录后重新加载。
+  func importSubscription(urlString: String, suggestedName: String?, kind: String, activate: Bool = true, editProfileId: String? = nil) async throws -> NativeStoredProfile {
+    let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+          let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+      throw SubscriptionImportError(message: "请输入有效的 http/https 订阅链接")
+    }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 30
+    request.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
+    request.setValue("application/yaml, text/yaml, text/plain, */*", forHTTPHeaderField: "Accept")
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await URLSession.shared.data(for: request)
+    } catch {
+      throw SubscriptionImportError(message: "下载订阅失败：\(error.localizedDescription)")
+    }
+    guard let http = response as? HTTPURLResponse else {
+      throw SubscriptionImportError(message: "下载订阅失败：服务器没有返回有效响应")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      throw SubscriptionImportError(message: "下载订阅失败：服务器返回 HTTP \(http.statusCode)")
+    }
+    guard let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw SubscriptionImportError(message: "下载订阅失败：返回内容为空或不是文本配置")
+    }
+
+    let metadata = Self.subscriptionMetadata(headers: http)
+    var raw: [String: Any]
+    do {
+      guard let stored = try store.read(clientStateKey) as? [String: Any] else {
+        throw SubscriptionImportError(message: "未找到客户端配置存储，无法导入订阅")
+      }
+      raw = stored
+    } catch let error as SubscriptionImportError {
+      throw error
+    } catch {
+      throw SubscriptionImportError(message: "读取本地配置失败：\(error.localizedDescription)")
+    }
+
+    let now = Self.isoNow()
+    let revision = "revision-\(UUID().uuidString.lowercased())"
+    let canonical = url.absoluteString
+    let resolvedURL = http.url?.absoluteString ?? canonical
+    let normalizedCanonical = Self.normalizedSubscriptionURL(canonical) ?? canonical
+    let normalizedResolved = Self.normalizedSubscriptionURL(resolvedURL) ?? resolvedURL
+    var profilesRaw = raw["profiles"] as? [[String: Any]] ?? []
+    let editingIndex: Int?
+    if let editProfileId {
+      guard let index = profilesRaw.firstIndex(where: { ($0["id"] as? String) == editProfileId }) else {
+        throw SubscriptionImportError(message: "要编辑的订阅已不存在")
+      }
+      guard (profilesRaw[index]["kind"] as? String) != "fboard" else {
+        throw SubscriptionImportError(message: "Flybit 账号订阅链接由账号自动获取，不能手动修改")
+      }
+      editingIndex = index
+    } else {
+      editingIndex = nil
+    }
+    // 编辑已有订阅时同时检查新链接是否已被其他订阅使用，避免悄悄合并或产生重复。
+    if let editingIndex {
+      for (index, item) in profilesRaw.enumerated() where index != editingIndex {
+        let candidates = [item["url"] as? String, item["nativeResolvedUrl"] as? String].compactMap { $0 }
+        for candidate in candidates {
+          let normalized = Self.normalizedSubscriptionURL(candidate) ?? candidate
+          if normalized == normalizedCanonical || normalized == normalizedResolved {
+            let otherName = (item["name"] as? String) ?? "其他订阅"
+            throw SubscriptionImportError(message: "该订阅链接已被「\(otherName)」使用，请直接编辑或刷新那个订阅")
+          }
+        }
+      }
+    }
+    let existingIndex = editingIndex ?? profilesRaw.firstIndex { item in
+      guard let itemURL = item["url"] as? String else { return false }
+      if itemURL == canonical || itemURL == trimmed || itemURL == resolvedURL { return true }
+      // 同一订阅忽略 format 参数/重定向最终地址差异（两端都归一化互比）：链接导入与账号同步互相识别，优先复用已有账号订阅（fboard）。
+      let normalizedItemURL = Self.normalizedSubscriptionURL(itemURL) ?? itemURL
+      if normalizedItemURL == normalizedCanonical || normalizedItemURL == normalizedResolved { return true }
+      if let storedResolved = item["nativeResolvedUrl"] as? String {
+        let normalizedStored = Self.normalizedSubscriptionURL(storedResolved) ?? storedResolved
+        if normalizedStored == normalizedCanonical || normalizedStored == normalizedResolved { return true }
+      }
+      // Flybit 账号同步：即使账户更换了订阅链接，也复用已有 fboard 账号订阅而不是新建。
+      if kind == "fboard", (item["kind"] as? String) == "fboard" { return true }
+      return false
+    }
+
+    let targetId: String
+    if let index = existingIndex {
+      var item = profilesRaw[index]
+      targetId = (item["id"] as? String) ?? "profile-\(UUID().uuidString.lowercased())"
+      item["id"] = targetId
+      if kind == "fboard" {
+        // 账号订阅接管：更新链接、类型与账户站点信息，后续刷新直接按账号链接覆盖同一份配置。
+        item["url"] = canonical
+        item["kind"] = "fboard"
+      }
+      if editProfileId != nil {
+        // 手动编辑链接：保持同一订阅 id，更新名称（若有改动）与链接。
+        let oldName = (item["name"] as? String) ?? ""
+        if let newName = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines), !newName.isEmpty {
+          let limited = String(newName.prefix(80))
+          if limited != oldName { item["name"] = limited; item["nameEdited"] = true }
+        }
+        item["url"] = canonical
+        item["kind"] = "subscription"
+      }
+      item["nativeResolvedUrl"] = resolvedURL
+      item["config"] = text
+      item["revision"] = revision
+      item["updatedAt"] = now
+      item.removeValue(forKey: "error")
+      Self.applyMetadata(metadata, to: &item)
+      if let suggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines), !suggested.isEmpty,
+         (item["nameEdited"] as? Bool) != true {
+        // FBoard 账户同步时使用账户声明的站点名（用户手动重命名过则保留）；普通链接已有名称保持不动。
+        if kind == "fboard" || (item["name"] as? String)?.isEmpty != false { item["name"] = suggested }
+      }
+      profilesRaw[index] = item
+    } else {
+      targetId = "profile-\(UUID().uuidString.lowercased())"
+      let fallbackName = URL(string: canonical)?.host ?? "订阅"
+      let name = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        ? suggestedName!.trimmingCharacters(in: .whitespacesAndNewlines)
+        : (kind == "fboard" ? (metadata.name ?? fallbackName) : (metadata.name ?? fallbackName))
+      var item: [String: Any] = [
+        "id": targetId, "name": name, "kind": kind, "url": canonical,
+        "config": text, "revision": revision, "createdAt": now, "updatedAt": now,
+        "nativeResolvedUrl": resolvedURL,
+      ]
+      Self.applyMetadata(metadata, to: &item)
+      profilesRaw.append(item)
+    }
+
+    raw["profiles"] = profilesRaw
+    if activate { raw["activeProfileId"] = targetId }
+    if disabledRulesByProfile[targetId] != nil {
+      disabledRulesByProfile.removeValue(forKey: targetId)
+      persistDisabledRules()
+    }
+    if var pending = raw["pendingCandidates"] as? [String: Any] {
+      pending.removeValue(forKey: targetId)
+      raw["pendingCandidates"] = pending
+    }
+    if var selections = raw["profileSelections"] as? [String: Any] {
+      if kind == "fboard" { selections.removeValue(forKey: targetId); raw["profileSelections"] = selections }
+    }
+    do {
+      try store.write(clientStateKey, value: raw)
+    } catch {
+      throw SubscriptionImportError(message: "保存订阅失败：\(error.localizedDescription)")
+    }
+    loadProfiles()
+    offlinePreviewKey = nil
+    offlinePreview = nil
+    configRulesKey = nil
+    configRules = []
+    ensureOfflinePreview()
+    ensureConfigRules()
+    trafficFetchedAt = nil
+    guard let imported = profiles.first(where: { $0.id == targetId }) else {
+      throw SubscriptionImportError(message: "订阅已保存但无法重新读取")
+    }
+    return imported
+  }
+
+  /// 导入本地 YAML 配置为新配置并设为当前（不自动连接）。
+  func addLocalConfig(name: String, config: String) {
+    guard !autoUpdateRunning else { flash("正在更新订阅，请稍后再导入本地配置"); return }
+    guard !busy else { flash("正在处理其他操作，请稍后再导入本地配置"); return }
+    let text = config.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else {
+      flash("本地配置文件为空，无法导入")
+      return
+    }
+    do {
+      guard var raw = try store.read(clientStateKey) as? [String: Any] else {
+        flash("未找到客户端配置存储，无法导入本地配置")
+        return
+      }
+      var profilesRaw = raw["profiles"] as? [[String: Any]] ?? []
+      let id = "profile-\(UUID().uuidString.lowercased())"
+      let now = Self.isoNow()
+      let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      let displayName = trimmedName.isEmpty ? "本地配置" : String(trimmedName.prefix(80))
+      profilesRaw.append([
+        "id": id, "name": displayName, "kind": "file", "config": config,
+        "revision": "revision-\(UUID().uuidString.lowercased())", "createdAt": now, "updatedAt": now,
+      ])
+      raw["profiles"] = profilesRaw
+      raw["activeProfileId"] = id
+      try store.write(clientStateKey, value: raw)
+      loadProfiles()
+      storedActiveProfileId = id
+      offlinePreviewKey = nil
+      offlinePreview = nil
+      configRulesKey = nil
+      configRules = []
+      ensureOfflinePreview()
+      ensureConfigRules()
+      trafficFetchedAt = nil
+      flash("已导入本地配置并设为当前：\(displayName)（不会自动连接，需要连接请启动）")
+    } catch {
+      flash("导入本地配置失败：\(error.localizedDescription)")
+    }
+  }
+
+  @discardableResult
+  private func renameProfileInStorage(id: String, newName: String, markEdited: Bool = true) -> NativeStoredProfile? {
+    do {
+      guard var raw = try store.read(clientStateKey) as? [String: Any],
+            var profilesRaw = raw["profiles"] as? [[String: Any]],
+            let index = profilesRaw.firstIndex(where: { ($0["id"] as? String) == id }) else { return nil }
+      profilesRaw[index]["name"] = String(newName.prefix(80))
+      if markEdited { profilesRaw[index]["nameEdited"] = true }
+      raw["profiles"] = profilesRaw
+      try store.write(clientStateKey, value: raw)
+      loadProfiles()
+      return profiles.first(where: { $0.id == id })
+    } catch {
+      return nil
+    }
+  }
+
+  func renameProfile(_ id: String, newName: String) {
+    let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else {
+      flash("配置名称不能为空")
+      return
+    }
+    if let updated = renameProfileInStorage(id: id, newName: name) {
+      flash("已重命名为：\(updated.name)")
+    } else {
+      flash("重命名失败：无法写入本地配置")
+    }
+  }
+
+  /// 删除本机保存的配置；若它正在运行则先停止内核，再移除并回退到剩余的第一份配置。
+  func deleteProfile(_ id: String) {
+    guard !autoUpdateRunning else { flash("正在更新订阅，请稍后再删除配置"); return }
+    guard let target = profiles.first(where: { $0.id == id }) else { return }
+    let deletingActive = (snapshot?.profileId == id) || (storedActiveProfileId == id) || isRunning == false && activeProfileId == id
+    Task {
+      if isRunning, snapshot?.profileId == id || storedActiveProfileId == id {
+        await stopCore()
+      }
+      do {
+        guard var raw = try store.read(clientStateKey) as? [String: Any] else { return }
+        var profilesRaw = raw["profiles"] as? [[String: Any]] ?? []
+        profilesRaw.removeAll { ($0["id"] as? String) == id }
+        raw["profiles"] = profilesRaw
+        let nextId = profilesRaw.first?["id"] as? String
+        // 删除非当前订阅时不要改动 activeProfileId，避免后台正在使用的配置被悄悄切走。
+        if deletingActive || (raw["activeProfileId"] as? String) == id { raw["activeProfileId"] = nextId ?? NSNull() }
+        if var pending = raw["pendingCandidates"] as? [String: Any] { pending.removeValue(forKey: id); raw["pendingCandidates"] = pending }
+        if var selections = raw["profileSelections"] as? [String: Any] { selections.removeValue(forKey: id); raw["profileSelections"] = selections }
+        try store.write(clientStateKey, value: raw)
+        offlineSelections.removeValue(forKey: id)
+        persistOfflineSelections()
+        disabledRulesByProfile.removeValue(forKey: id)
+        persistDisabledRules()
+        customRulesByProfile.removeValue(forKey: id)
+        persistCustomRules()
+        proxyChainsByProfile.removeValue(forKey: id)
+        persistProxyChains()
+        if nodeLatenciesByProfile.removeValue(forKey: id) != nil { persistNodeLatencies() }
+        if autoUpdateLastByProfile.removeValue(forKey: id) != nil { saveAutoUpdateLastByProfile() }
+        loadProfiles()
+        offlinePreviewKey = nil
+        offlinePreview = nil
+        ensureOfflinePreview()
+        trafficFetchedAt = nil
+        flash("已删除配置：\(target.name)")
+      } catch {
+        flash("删除配置失败：\(error.localizedDescription)")
+      }
+    }
+  }
+
+  /// 刷新已有订阅：重新下载其订阅链接并更新配置；Flybit 账号订阅先取账户当前链接；正在使用则重连，否则只更新保存内容。
+  func refreshProfile(_ id: String) {
+    guard refreshingProfileId == nil, let profile = profiles.first(where: { $0.id == id }) else { return }
+    let kind = profile.kind ?? "subscription"
+    guard kind == "fboard" || (profile.url ?? "").isEmpty == false else {
+      flash("这是本地配置，没有可在线刷新的订阅链接")
+      return
+    }
+    guard !autoUpdateRunning else { flash("正在更新订阅，请稍后再手动刷新"); return }
+    guard !busy else { flash("正在处理其他操作，请稍后再刷新订阅"); return }
+    refreshingProfileId = id
+    Task {
+      defer { refreshingProfileId = nil }
+      do {
+        var urlToFetch = profile.url ?? ""
+        var suggestedName = profile.name
+        if kind == "fboard" {
+          let account = try await fetchAccountSubscriptionURL()
+          urlToFetch = account.url
+          if let site = account.siteName, !site.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { suggestedName = site }
+        }
+        // 刷新永远不改当前选择；只有该配置此刻仍在运行中，才在完成后用新配置重连。
+        let updated = try await importSubscription(urlString: urlToFetch, suggestedName: suggestedName, kind: kind, activate: false)
+        let stillRunningThis = isRunning && snapshot?.profileId == updated.id && activeProfileId == updated.id
+        if stillRunningThis {
+          let restarted = await applyImportedProfile(updated.id)
+          flash(restarted ? "订阅已更新，正在重连：\(updated.name)" : "订阅已更新，但重连未成功；请查看错误提示")
+        } else {
+          flash("订阅已更新：\(updated.name)")
+        }
+      } catch {
+        flash("刷新订阅失败：\(error.localizedDescription)")
+      }
+    }
+  }
+
+  /// 编辑订阅：链接类可改名称与链接（重新下载成功才替换，失败保持旧配置）；本地文件只改名称；Flybit 账号禁止修改链接。
+  @discardableResult
+  func editSubscriptionProfile(id: String, name: String, newURL: String) async throws -> NativeStoredProfile {
+    guard let existing = profiles.first(where: { $0.id == id }) else {
+      throw SubscriptionImportError(message: "要编辑的订阅已不存在")
+    }
+    guard ProfileSource(kind: existing.kind) != .flybit else {
+      throw SubscriptionImportError(message: "Flybit 账号订阅链接由账号自动获取，只能复制，不能手动修改")
+    }
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty else { throw SubscriptionImportError(message: "订阅名称不能为空") }
+    guard trimmedName.count <= 80 else { throw SubscriptionImportError(message: "订阅名称不能超过 80 个字符") }
+    guard !trimmedName.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+      throw SubscriptionImportError(message: "订阅名称不能包含控制字符")
+    }
+    let source = ProfileSource(kind: existing.kind)
+    if source == .localFile {
+      guard let updated = renameProfileInStorage(id: id, newName: trimmedName) else {
+        throw SubscriptionImportError(message: "保存本地配置名称失败")
+      }
+      return updated
+    }
+    let trimmedURL = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmedURL), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil, url.user == nil, url.password == nil else {
+      throw SubscriptionImportError(message: "请输入有效的 http/https 订阅链接")
+    }
+    let oldNormalized = Self.normalizedSubscriptionURL(existing.url ?? "") ?? (existing.url ?? "")
+    let newNormalized = Self.normalizedSubscriptionURL(trimmedURL) ?? trimmedURL
+    if oldNormalized == newNormalized {
+      // 仅改名称（或链接规范化后未变）：不需要重新下载。
+      if trimmedName == existing.name { return existing }
+      guard let updated = renameProfileInStorage(id: id, newName: trimmedName, markEdited: true) else {
+        throw SubscriptionImportError(message: "保存订阅名称失败")
+      }
+      flash("订阅已更新：\(updated.name)")
+      return updated
+    }
+    guard !autoUpdateRunning else { throw SubscriptionImportError(message: "正在更新订阅，请稍后再编辑") }
+    guard !busy else { throw SubscriptionImportError(message: "正在处理其他操作，请稍后再编辑") }
+    for other in profiles where other.id != id {
+      guard let otherURL = other.url, !otherURL.isEmpty else { continue }
+      let normalized = Self.normalizedSubscriptionURL(otherURL) ?? otherURL
+      if normalized == newNormalized {
+        throw SubscriptionImportError(message: "该订阅链接已被「\(other.name)」使用，请直接编辑或刷新那个订阅")
+      }
+    }
+    busy = true
+    refreshingProfileId = id
+    let updated: NativeStoredProfile
+    do {
+      updated = try await importSubscription(urlString: trimmedURL, suggestedName: trimmedName, kind: "subscription", activate: false, editProfileId: id)
+    } catch {
+      busy = false
+      refreshingProfileId = nil
+      throw error
+    }
+    // 下载/写入完成即释放 busy，随后如果该订阅仍在运行才允许真正重连。
+    busy = false
+    refreshingProfileId = nil
+    let stillRunningThis = isRunning && snapshot?.profileId == updated.id && activeProfileId == updated.id
+    if stillRunningThis {
+      let restarted = await applyImportedProfile(updated.id)
+      flash(restarted ? "订阅已更新并重连：\(updated.name)" : "订阅已更新，但重连未成功；请查看错误提示")
+    } else {
+      flash("订阅已更新：\(updated.name)")
+    }
+    return updated
+  }
+
+  /// 将刚导入/刷新的配置设为当前配置并重新连接；返回值以真实启动结果为准，busy/启动失败返回 false。
+  @discardableResult
+  func applyImportedProfile(_ id: String) async -> Bool {
+    guard let profile = profiles.first(where: { $0.id == id }) else { return false }
+    storedActiveProfileId = id
+    persistActiveProfile(id)
+    offlinePreviewKey = nil
+    offlinePreview = nil
+    configRulesKey = nil
+    configRules = []
+    ensureOfflinePreview()
+    ensureConfigRules()
+    trafficFetchedAt = nil
+    return await startCore(profile: profile, switching: true)
+  }
+
+  private static func isoNow() -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: Date())
+  }
+
+  private struct ImportedMetadata {
+    var name: String?
+    var upload: Int64?
+    var download: Int64?
+    var total: Int64?
+    var expire: Int64?
+    var homepage: String?
+    var apiType: String?
+    var apiUrl: String?
+  }
+
+  private static func applyMetadata(_ metadata: ImportedMetadata, to item: inout [String: Any]) {
+    if let name = metadata.name, !name.isEmpty, (item["name"] as? String)?.isEmpty != false { item["name"] = name }
+    if let upload = metadata.upload { item["upload"] = upload }
+    if let download = metadata.download { item["download"] = download }
+    if let total = metadata.total { item["total"] = total }
+    if let expire = metadata.expire { item["expire"] = expire }
+    if let homepage = metadata.homepage { item["homepage"] = homepage }
+    if let apiType = metadata.apiType { item["apiType"] = apiType }
+    if let apiUrl = metadata.apiUrl { item["apiUrl"] = apiUrl }
+  }
+
+  private static func subscriptionMetadata(headers: HTTPURLResponse) -> ImportedMetadata {
+    var result = ImportedMetadata()
+    if let userinfo = headers.value(forHTTPHeaderField: "subscription-userinfo") {
+      for fragment in userinfo.split(separator: ";") {
+        let parts = fragment.split(separator: "=", maxSplits: 1)
+        guard parts.count == 2 else { continue }
+        let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+        let rawValue = parts[1].trimmingCharacters(in: .whitespaces)
+        guard let number = Double(rawValue), number.isFinite, number >= 0 else { continue }
+        let value = Int64(number)
+        switch key {
+        case "upload": result.upload = value
+        case "download": result.download = value
+        case "total": result.total = value
+        case "expire": result.expire = value
+        default: break
+        }
+      }
+    }
+    if let disposition = headers.value(forHTTPHeaderField: "content-disposition") {
+      result.name = Self.headerName(disposition)
+    }
+    if result.name == nil, let title = headers.value(forHTTPHeaderField: "profile-title") {
+      var decoded = title
+      if title.hasPrefix("base64:"), let data = Data(base64Encoded: String(title.dropFirst(7))) {
+        decoded = String(data: data, encoding: .utf8) ?? ""
+      }
+      let cleaned = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !cleaned.isEmpty { result.name = cleaned }
+    }
+    if let homepage = headers.value(forHTTPHeaderField: "profile-web-page-url"),
+       let url = URL(string: homepage), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil, url.user == nil {
+      result.homepage = url.absoluteString
+    }
+    if headers.value(forHTTPHeaderField: "api-type")?.trimmingCharacters(in: .whitespaces).lowercased() == "fboard" {
+      result.apiType = "fboard"
+      if let api = headers.value(forHTTPHeaderField: "api-url")?.trimmingCharacters(in: .whitespaces),
+         var components = URLComponents(string: api), let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+         let host = components.host, !host.isEmpty, components.user == nil, components.password == nil, components.query == nil, components.fragment == nil {
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        result.apiUrl = components.string ?? api
+      }
+    }
+    return result
+  }
+
+  /// 订阅地址归一键：去掉 format 查询参数并排序其余查询项，用于识别「同一订阅的不同格式链接」。
+  static func normalizedSubscriptionURL(_ raw: String) -> String? {
+    guard var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+    components.fragment = nil
+    var items = (components.queryItems ?? []).filter { $0.name.lowercased() != "format" }
+    items.sort { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+    components.queryItems = items.isEmpty ? nil : items
+    return components.url?.absoluteString
+  }
+
+  private static func headerName(_ disposition: String) -> String? {
+    guard let range = disposition.range(of: "filename\\*?=", options: [.regularExpression, .caseInsensitive]) else { return nil }
+    var value = String(disposition[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+    if let semi = value.firstIndex(of: ";") { value = String(value[..<semi]) }
+    value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+    if value.lowercased().hasPrefix("utf-8''") { value = String(value.dropFirst(7)) }
+    if let decoded = value.removingPercentEncoding, !decoded.isEmpty { value = decoded }
+    let base = (value as NSString).deletingPathExtension
+    let cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines)
+    return cleaned.isEmpty ? nil : String(cleaned.prefix(80))
+  }
+
+  // MARK: - 连接、日志、统计（原版页面数据）
+
+  /// 读取完整连接明细。仅在「连接」页可见时按秒调用，主轮询仍保持 omitConnections 的轻量快照。
+  func refreshConnections() async {
+    do {
+      let raw = try await vpn.snapshot(["omitConnections": false])
+      guard let dictionary = raw as? [String: Any] else { return }
+      let data = try JSONSerialization.data(withJSONObject: dictionary)
+      let decoded = try JSONDecoder().decode(NativeCoreSnapshot.self, from: data)
+      connections = decoded.connections ?? []
+      connectionsError = nil
+    } catch {
+      connectionsError = describe(error)
+    }
+  }
+
+  func closeConnection(_ id: String) {
+    guard !busy, let instance = snapshot?.instanceId, !instance.isEmpty else { return }
+    Task {
+      busy = true
+      defer { busy = false }
+      do {
+        _ = try await vpn.request("core.closeConnection", ["id": id, "instanceId": instance])
+        await refreshConnections()
+        await refreshSnapshot()
+      } catch {
+        flash("关闭连接失败：\(describe(error))")
+        await refreshConnections()
+      }
+    }
+  }
+
+  func refreshLogs() async {
+    do {
+      // 只取最近至多 128 条日志尾部，避免历史日志很多时整段读入并常驻内存。
+      let probeRaw = try await vpn.request("logs.get", ["pageSize": 1])
+      guard let probeDict = probeRaw as? [String: Any] else { logs = []; return }
+      let probeData = try JSONSerialization.data(withJSONObject: probeDict)
+      let probe = try JSONDecoder().decode(NativeLogPage.self, from: probeData)
+      let through = probe.through ?? 0
+      guard through > 0 else { logs = []; logsError = nil; return }
+      let after: UInt64 = through > 128 ? through - 128 : 0
+      let raw = try await vpn.request("logs.get", ["pageSize": 128, "after": after, "through": through])
+      guard let dictionary = raw as? [String: Any] else { logs = []; return }
+      let data = try JSONSerialization.data(withJSONObject: dictionary)
+      logs = try JSONDecoder().decode(NativeLogPage.self, from: data).rows ?? []
+      logsError = nil
+    } catch {
+      logsError = describe(error)
+    }
+  }
+
+  func clearLogs() {
+    guard !busy else { return }
+    Task {
+      busy = true
+      defer { busy = false }
+      do {
+        _ = try await vpn.request("logs.clear", [:])
+        await refreshLogs()
+        flash("日志已清空")
+      } catch {
+        flash("清空日志失败：\(describe(error))")
+      }
+    }
+  }
+
+  /// 读取当前配置的日汇总与目标域名排行。
+  func refreshStatistics(days: Int, page: Int = 1, profileId: String? = nil) async {
+    let targetId = profileId ?? activeProfile?.id
+    guard let profile = profiles.first(where: { $0.id == targetId }) ?? activeProfile else {
+      statistics = nil
+      statisticsError = "尚未选择订阅"
+      return
+    }
+    do {
+      let raw = try await vpn.traffic("traffic.get", ["profileIds": [profile.id], "days": days, "page": page])
+      guard let dictionary = raw as? [String: Any] else { return }
+      let data = try JSONSerialization.data(withJSONObject: dictionary)
+      statistics = try JSONDecoder().decode(NativeTrafficResult.self, from: data)
+      statisticsError = nil
+    } catch {
+      statisticsError = describe(error)
+    }
+  }
+
+  // MARK: - 链式节点管理（独立 Swift 编译器见 ProxyChains.swift）
+
+  private func loadProxyChains() {
+    if let data = UserDefaults.standard.data(forKey: proxyChainsKey),
+       let decoded = try? JSONDecoder().decode([String: [NativeProxyChain]].self, from: data) {
+      proxyChainsByProfile = decoded
+    }
+    var changed = false
+    for profile in profiles where proxyChainsByProfile[profile.id] == nil {
+      if let legacy = profile.proxyChains, !legacy.isEmpty {
+        proxyChainsByProfile[profile.id] = legacy
+        changed = true
+      }
+    }
+    if changed { persistProxyChains() }
+  }
+
+  private func persistProxyChains() {
+    if let data = try? JSONEncoder().encode(proxyChainsByProfile) {
+      UserDefaults.standard.set(data, forKey: proxyChainsKey)
+    }
+  }
+
+  var activeProxyChains: [NativeProxyChain] {
+    guard let id = activeProfileId else { return [] }
+    return proxyChainsByProfile[id] ?? []
+  }
+
+  func chainCompileIssue(for chain: NativeProxyChain) -> String? {
+    chainCompileIssues[chain.name] ?? chainCompileIssues[chain.id]
+  }
+
+  private func commitProxyChains(_ next: [NativeProxyChain], message: String) {
+    guard let profileId = activeProfileId else { return }
+    proxyChainsByProfile[profileId] = next
+    persistProxyChains()
+    offlinePreviewKey = nil
+    offlinePreview = nil
+    ensureOfflinePreview()
+    flash(message)
+    if isRunning, let profile = activeProfile {
+      Task { await startCore(profile: profile, switching: true) }
+    }
+  }
+
+  func addProxyChain(_ chain: NativeProxyChain) {
+    guard activeProfileId != nil else { flash("请先导入订阅"); return }
+    var next = activeProxyChains
+    next.append(chain)
+    commitProxyChains(next, message: "已添加链式节点：\(chain.name)")
+  }
+
+  func updateProxyChain(_ chain: NativeProxyChain) {
+    guard let profileId = activeProfileId else { return }
+    var next = activeProxyChains
+    guard let index = next.firstIndex(where: { $0.id == chain.id }) else { return }
+    let oldName = next[index].name
+    next[index] = chain
+    // 重命名时同步更新同订阅里把它作为前置的链式节点，避免引用悬空。
+    if oldName != chain.name, !oldName.isEmpty {
+      for i in next.indices where i != index {
+        guard next[i].customFirstHop == nil, (next[i].firstHopProfileId ?? profileId) == profileId, next[i].firstHop == oldName else { continue }
+        next[i].firstHop = chain.name
+      }
+    }
+    commitProxyChains(next, message: "已更新链式节点：\(chain.name)")
+  }
+
+  func deleteProxyChain(_ id: String) {
+    var next = activeProxyChains
+    guard let index = next.firstIndex(where: { $0.id == id }) else { return }
+    let removed = next.remove(at: index)
+    commitProxyChains(next, message: "已删除链式节点：\(removed.name)")
+  }
+
+  func setProxyChainEnabled(_ id: String, enabled: Bool) {
+    var next = activeProxyChains
+    guard let index = next.firstIndex(where: { $0.id == id }) else { return }
+    next[index].enabled = enabled
+    commitProxyChains(next, message: enabled ? "已启用链式节点" : "已停用链式节点")
+  }
+
+  // MARK: - 规则页数据
+
+  /// 从当前订阅的已保存配置解析静态规则列表；按配置版本缓存，不常驻原始 YAML。
+  func ensureConfigRules() {
+    guard let profile = activeProfile else {
+      configRules = []
+      configRulesKey = nil
+      return
+    }
+    let key = "\(profile.id)|\(profile.revision)"
+    guard configRulesKey != key || configRules.isEmpty else { return }
+    configRulesKey = key
+    configRules = NativeConfigRulesParser.parse(profile.config)
+  }
+
+  private func loadDisabledRules() {
+    guard let data = UserDefaults.standard.data(forKey: disabledRulesKey),
+          let decoded = try? JSONDecoder().decode([String: Set<Int>].self, from: data) else { return }
+    disabledRulesByProfile = decoded
+  }
+
+  private func persistDisabledRules() {
+    if let data = try? JSONEncoder().encode(disabledRulesByProfile) {
+      UserDefaults.standard.set(data, forKey: disabledRulesKey)
+    }
+  }
+
+  var savedDisabledRuleIndices: Set<Int> {
+    guard let id = activeProfileId else { return [] }
+    return disabledRulesByProfile[id] ?? []
+  }
+
+  private func loadCustomRules() {
+    if let data = UserDefaults.standard.data(forKey: customRulesKey),
+       let decoded = try? JSONDecoder().decode([String: [NativeCustomRule]].self, from: data) {
+      customRulesByProfile = decoded
+    }
+    // 只读接管旧客户端保存的自定义规则（原生键中尚无该订阅记录时）。
+    var changed = false
+    for profile in profiles where customRulesByProfile[profile.id] == nil {
+      if let legacy = profile.routingRules, !legacy.isEmpty {
+        customRulesByProfile[profile.id] = legacy
+        changed = true
+      }
+    }
+    if changed { persistCustomRules() }
+  }
+
+  private func persistCustomRules() {
+    if let data = try? JSONEncoder().encode(customRulesByProfile) {
+      UserDefaults.standard.set(data, forKey: customRulesKey)
+    }
+  }
+
+  var activeCustomRules: [NativeCustomRule] {
+    guard let id = activeProfileId else { return [] }
+    return customRulesByProfile[id] ?? []
+  }
+
+  /// 最终生效规则 = 启用的本地自定义规则（按顺序在前）+ 订阅配置规则。
+  var effectiveRules: [NativeConfigRule] {
+    NativeCustomRuleConfig.effectiveRules(customRules: activeCustomRules, configRules: configRules)
+  }
+
+  private func commitCustomRules(_ next: [NativeCustomRule], message: String) {
+    guard let profileId = activeProfileId else { return }
+    customRulesByProfile[profileId] = next
+    persistCustomRules()
+    // 规则数量/顺序改变后旧的停用序号不再可靠，清空后由重连后的内核实际状态重新校准。
+    disabledRulesByProfile.removeValue(forKey: profileId)
+    persistDisabledRules()
+    flash(message)
+    if isRunning, let profile = activeProfile {
+      Task { await startCore(profile: profile, switching: true) }
+    }
+  }
+
+  func addCustomRules(_ rules: [NativeCustomRule]) {
+    guard activeProfileId != nil else { flash("请先导入订阅"); return }
+    var next = activeCustomRules
+    var seen = Set(next.map { $0.raw.lowercased() })
+    var added = 0
+    for rule in rules {
+      guard seen.insert(rule.raw.lowercased()).inserted else { continue }
+      next.append(rule)
+      added += 1
+    }
+    guard added > 0 else { flash("没有新增规则（可能已存在）"); return }
+    commitCustomRules(next, message: "已导入 \(added) 条自定义规则")
+  }
+
+  func addCustomRule(_ rule: NativeCustomRule) {
+    guard activeProfileId != nil else { flash("请先导入订阅"); return }
+    var next = activeCustomRules
+    next.append(rule)
+    commitCustomRules(next, message: "已添加规则：\(rule.raw)")
+  }
+
+  func updateCustomRule(_ rule: NativeCustomRule) {
+    var next = activeCustomRules
+    guard let index = next.firstIndex(where: { $0.id == rule.id }) else { return }
+    next[index] = rule
+    commitCustomRules(next, message: "已更新规则：\(rule.raw)")
+  }
+
+  func deleteCustomRule(_ id: String) {
+    var next = activeCustomRules
+    guard let index = next.firstIndex(where: { $0.id == id }) else { return }
+    let removed = next.remove(at: index)
+    commitCustomRules(next, message: "已删除规则：\(removed.raw)")
+  }
+
+  func setCustomRuleEnabled(_ id: String, enabled: Bool) {
+    var next = activeCustomRules
+    guard let index = next.firstIndex(where: { $0.id == id }) else { return }
+    next[index].enabled = enabled
+    commitCustomRules(next, message: enabled ? "已启用规则" : "已停用规则")
+  }
+
+  func moveCustomRule(_ id: String, upward: Bool) {
+    var next = activeCustomRules
+    guard let index = next.firstIndex(where: { $0.id == id }) else { return }
+    let target = upward ? index - 1 : index + 1
+    guard next.indices.contains(target) else { return }
+    next.swapAt(index, target)
+    commitCustomRules(next, message: "已调整规则顺序")
+  }
+
+  /// 记录最近一个真正的前台普通 App（忽略 Nodex 自己与菜单栏/后台辅助程序，防止 thaw 等工具干扰快捷添加）。
+  func trackForegroundApplication(_ app: NSRunningApplication?) {
+    guard let app, !app.isTerminated, app.activationPolicy == .regular else { return }
+    let bundle = app.bundleIdentifier ?? ""
+    if bundle == (Bundle.main.bundleIdentifier ?? "") { return }
+    lastForegroundAppName = app.localizedName
+    lastForegroundAppPath = app.executableURL?.path
+    lastForegroundBundleId = app.bundleIdentifier
+  }
+
+  /// 菜单面板打开时优先使用最近一个普通前台 App；当前前台若是 Nodex 或菜单栏工具则回退到最近记录。
+  func captureFrontmostForQuickAdd() {
+    let current = NSWorkspace.shared.frontmostApplication
+    let ownBundle = Bundle.main.bundleIdentifier ?? ""
+    if let current, current.activationPolicy == .regular, !current.isTerminated, current.bundleIdentifier != ownBundle {
+      trackForegroundApplication(current)
+    }
+    quickAddAppName = lastForegroundAppName
+    quickAddAppPath = lastForegroundAppPath
+    quickAddBundleId = lastForegroundBundleId
+  }
+
+  private func persistBrowserAutomationStates() {
+    if let data = try? JSONEncoder().encode(browserAutomationStates) {
+      UserDefaults.standard.set(data, forKey: browserAutomationStatesKey)
+    }
+  }
+
+  /// 设置页手动请求/重新请求浏览器自动化权限。
+  func requestBrowserAutomation(bundleId: String) {
+    guard let target = BrowserAutomationTarget.supported.first(where: { $0.bundleId == bundleId }) else { return }
+    browserPermissionNotice = "正在请求读取 \(target.name) 当前标签页的权限…"
+    Task {
+      let result = await BrowserAutomationRunner.run(target)
+      if let url = result.url, let host = Self.fullHostname(from: url), !host.isEmpty {
+        browserAutomationStates[bundleId] = "allowed"
+        persistBrowserAutomationStates()
+        browserPermissionNotice = "已获得权限：可读取 \(target.name) 当前标签页域名（\(host)）"
+      } else if result.denied {
+        browserAutomationStates[bundleId] = "denied"
+        persistBrowserAutomationStates()
+        browserPermissionNotice = "未获得 \(target.name) 权限。系统不会再次弹窗；请点「打开系统设置」，在 隐私与安全性 → 自动化 中允许 Nodex 控制 \(target.name)。"
+      } else {
+        browserPermissionNotice = "未能读取 \(target.name) 当前标签页：请确认浏览器已打开一个窗口后重试。\(result.errorText.map { "（\(String($0.prefix(160)))）" } ?? "")"
+      }
+    }
+  }
+
+  func browserAutomationStatusText(for bundleId: String) -> String {
+    switch browserAutomationStates[bundleId] {
+    case "allowed": return "已授权"
+    case "denied": return "已拒绝"
+    default: return "未检测"
+    }
+  }
+
+  /// 从浏览器 URL 提取完整主机名（保留所有子域，如 www.example.com；去掉末尾点和端口）。
+  static func fullHostname(from raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let host = URLComponents(string: trimmed)?.host?.lowercased(), !host.isEmpty {
+      return host.hasSuffix(".") ? String(host.dropLast()) : host
+    }
+    // 对不规范 URL 回退：取 scheme:// 之后到 / 之前的部分并去端口。
+    if let range = trimmed.range(of: "://") {
+      var authority = String(trimmed[range.upperBound...].prefix { $0 != "/" && $0 != "?" && $0 != "#" })
+      if let at = authority.lastIndex(of: "@") { authority = String(authority[authority.index(after: at)...]) }
+      if !authority.hasPrefix("["), let colon = authority.lastIndex(of: ":") { authority = String(authority[..<colon]) }
+      let host = authority.lowercased()
+      return host.isEmpty ? nil : host
+    }
+    return nil
+  }
+
+  /// 菜单「添加规则…」：普通 App 默认用完整可执行路径（PROCESS-PATH）；浏览器采集当前标签页域名 + 匹配连接的域名候选。
+  func requestQuickAddRule() {
+    if quickAddAppName == nil, quickAddAppPath == nil, quickAddBundleId == nil { captureFrontmostForQuickAdd() }
+    let appName = quickAddAppName
+    let appPath = quickAddAppPath
+    let bundleId = quickAddBundleId
+    Task {
+      await refreshConnections()
+      let browserBundleHints = ["com.apple.safari", "com.google.chrome", "com.microsoft.edgemac", "company.thebrowser.browser", "org.mozilla.firefox", "com.brave.browser", "com.kagi.kagimacos", "com.operasoftware.opera"]
+      let lowerName = appName?.lowercased() ?? ""
+      let lowerBundle = bundleId?.lowercased() ?? ""
+      let isBrowser = browserBundleHints.contains(lowerBundle) || ["safari", "chrome", "chromium", "edge", "arc", "firefox", "brave", "orion", "opera"].contains { lowerName.contains($0) }
+      var domains: [String] = []
+      if isBrowser {
+        if let target = BrowserAutomationTarget.target(bundleId: bundleId ?? "", appName: appName ?? ""),
+           browserAutomationStates[target.bundleId] != "denied" {
+          let result = await BrowserAutomationRunner.run(target)
+          if let tabURL = result.url, let host = Self.fullHostname(from: tabURL), !host.isEmpty {
+            domains.append(host)
+            if browserAutomationStates[target.bundleId] != "allowed" {
+              browserAutomationStates[target.bundleId] = "allowed"
+              persistBrowserAutomationStates()
+            }
+          } else if result.denied {
+            // 记住拒绝状态：之后快捷添加直接回退连接域名，不再反复请求系统弹窗/osascript。
+            browserAutomationStates[target.bundleId] = "denied"
+            persistBrowserAutomationStates()
+          }
+        }
+        let hintTokens = ["safari", "chrome", "chromium", "edge", "arc", "firefox", "brave", "orion", "opera"]
+        var browserDomains: [String] = []
+        var seen = Set(domains)
+        for connection in connections {
+          guard let host = connection.destinationHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty, seen.insert(host).inserted else { continue }
+          let process = connection.process?.lowercased() ?? ""
+          let matches = !process.isEmpty && (process.contains(lowerName) || hintTokens.contains { token in (lowerName.contains(token) || lowerBundle.contains(token)) && process.contains(token) })
+          if matches { browserDomains.append(host) }
+        }
+        // 仅使用明确属于该浏览器进程的连接候选；不把其他 App/后台请求的域名混进来。
+        for host in browserDomains where domains.count < 8 && seen.insert(host).inserted { domains.append(host) }
+      }
+      ruleDraftRequest = RuleDraftContext(id: UUID(), appName: appName, appPath: appPath, domains: isBrowser ? domains : [])
+      NotificationCenter.default.post(name: .nodexOpenRules, object: nil)
+    }
+  }
+
+  func consumeRuleDraftRequest() -> RuleDraftContext? {
+    let context = ruleDraftRequest
+    ruleDraftRequest = nil
+    return context
+  }
+
+  /// 连接后读取内核最终规则顺序的命中次数与停用状态，并以内核实际状态校准本机停用记录。
+  func refreshRules() async {
+    guard isRunning, let revision = snapshot?.revision, !revision.isEmpty, let profileId = snapshot?.profileId, !profileId.isEmpty else {
+      liveRuleHits = []
+      return
+    }
+    do {
+      let raw = try await vpn.request("core.rules.get", ["profileId": profileId, "revision": revision])
+      if let array = raw as? [Any] {
+        let data = try JSONSerialization.data(withJSONObject: array)
+        let hits = try JSONDecoder().decode([NativeRuleHit].self, from: data)
+        liveRuleHits = hits
+        let actual = Set(hits.filter { $0.disabled == true }.map(\.index))
+        if disabledRulesByProfile[profileId] != actual {
+          disabledRulesByProfile[profileId] = actual
+          persistDisabledRules()
+        }
+      } else {
+        liveRuleHits = []
+      }
+      rulesError = nil
+    } catch {
+      rulesError = describe(error)
+    }
+  }
+
+  /// 启用/停用最终规则列表中的一条规则（仅在运行中且实时规则与配置规则可对齐时可用）。
+  func setRuleEnabled(index: Int, enabled: Bool) {
+    guard !busy, isRunning, let revision = snapshot?.revision, !revision.isEmpty,
+          let profileId = snapshot?.profileId, !profileId.isEmpty else {
+      flash("连接后才能启用或停用规则")
+      return
+    }
+    guard liveRuleHits.count == effectiveRules.count else {
+      flash("实时规则含覆写或脚本，与最终规则不一致，暂不支持在此切换")
+      return
+    }
+    let disabled = !enabled
+    Task {
+      busy = true
+      defer { busy = false }
+      do {
+        _ = try await vpn.request("core.rules.set", ["index": index, "profileId": profileId, "revision": revision, "disabled": disabled])
+        await refreshRules()
+        var set = disabledRulesByProfile[profileId] ?? []
+        if disabled { set.insert(index) } else { set.remove(index) }
+        disabledRulesByProfile[profileId] = set
+        persistDisabledRules()
+        flash(disabled ? "已停用第 \(index + 1) 条规则" : "已启用第 \(index + 1) 条规则")
+      } catch {
+        flash("切换规则失败：\(describe(error))")
+        await refreshRules()
+      }
+    }
+  }
+
+  // MARK: - 路由追踪（core.rules.trace）
+
+  /// 用当前运行内核实际生效的规则追踪一个目标的路由结果。
+  func traceRule(host: String, port: Int, network: String, process: String, processPath: String) async throws -> NativeRuleTraceResult {
+    guard isRunning, let revision = snapshot?.revision, !revision.isEmpty,
+          let profileId = snapshot?.profileId, !profileId.isEmpty,
+          let instance = snapshot?.instanceId, !instance.isEmpty else {
+      throw SubscriptionImportError(message: "请先在首页启动连接，追踪使用当前实际生效的规则")
+    }
+    var payload: [String: Any] = [
+      "profileId": profileId, "revision": revision, "expectedInstanceId": instance,
+      "host": host.trimmingCharacters(in: .whitespacesAndNewlines), "network": network,
+    ]
+    if port > 0 { payload["port"] = port }
+    let proc = process.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !proc.isEmpty { payload["process"] = proc }
+    let path = processPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !path.isEmpty { payload["processPath"] = path }
+    let raw = try await vpn.request("core.rules.trace", payload)
+    guard let dictionary = raw as? [String: Any] else {
+      throw SubscriptionImportError(message: "路由追踪响应格式无效")
+    }
+    let data = try JSONSerialization.data(withJSONObject: dictionary)
+    return try JSONDecoder().decode(NativeRuleTraceResult.self, from: data)
+  }
+
+  // MARK: - 订阅定时更新（普通订阅按链接；Flybit 账号订阅先刷新账户链接再比对更新）
+
+  private func loadAutoUpdateSettings() {
+    let defaults = UserDefaults.standard
+    if defaults.object(forKey: autoUpdateEnabledKey) != nil { autoUpdateEnabled = defaults.bool(forKey: autoUpdateEnabledKey) }
+    let hours = defaults.integer(forKey: autoUpdateIntervalKey)
+    if hours > 0 { autoUpdateIntervalHours = hours }
+    if let data = defaults.data(forKey: autoUpdateLastByProfileKey),
+       let decoded = try? JSONDecoder().decode([String: Double].self, from: data) { autoUpdateLastByProfile = decoded }
+    let stamp = defaults.double(forKey: autoUpdateLastRunKey)
+    if stamp > 0 { autoUpdateLastRun = Date(timeIntervalSince1970: stamp) }
+  }
+
+  private func persistAutoUpdateSettings() {
+    let defaults = UserDefaults.standard
+    defaults.set(autoUpdateEnabled, forKey: autoUpdateEnabledKey)
+    defaults.set(autoUpdateIntervalHours, forKey: autoUpdateIntervalKey)
+  }
+
+  func setAutoUpdateEnabled(_ enabled: Bool) {
+    autoUpdateEnabled = enabled
+    persistAutoUpdateSettings()
+  }
+
+  func setAutoUpdateIntervalHours(_ hours: Int) {
+    guard [1, 3, 6, 12, 24].contains(hours) else { return }
+    autoUpdateIntervalHours = hours
+    persistAutoUpdateSettings()
+  }
+
+  private func autoUpdateLoop() async {
+    while !Task.isCancelled {
+      await runScheduledAutoUpdateIfDue()
+      do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { break }
+    }
+  }
+
+  private func runScheduledAutoUpdateIfDue() async {
+    guard autoUpdateEnabled, !autoUpdateRunning, !busy else { return }
+    let now = Date().timeIntervalSince1970
+    let candidates = profiles.filter { ($0.url ?? "").isEmpty == false }
+    guard !candidates.isEmpty else { return }
+    // 首次启用时只建立时间基线，不立刻在后台发起全部订阅更新。
+    if autoUpdateLastByProfile.isEmpty {
+      for profile in candidates { autoUpdateLastByProfile[profile.id] = now }
+      saveAutoUpdateLastByProfile()
+      if autoUpdateLastRun == nil { autoUpdateLastRun = Date(); UserDefaults.standard.set(now, forKey: autoUpdateLastRunKey) }
+      return
+    }
+    let interval = Double(max(1, autoUpdateIntervalHours)) * 3600
+    let due = candidates.filter { now - (autoUpdateLastByProfile[$0.id] ?? 0) >= interval }
+    guard !due.isEmpty else { return }
+    await performAutoUpdate(profiles: due)
+  }
+
+  private func saveAutoUpdateLastByProfile() {
+    if let data = try? JSONEncoder().encode(autoUpdateLastByProfile) {
+      UserDefaults.standard.set(data, forKey: autoUpdateLastByProfileKey)
+    }
+  }
+
+  /// 设置页「立即更新全部订阅」：无视间隔，逐个检查更新；Flybit 账号订阅先获取账户最新订阅链接。
+  func checkSubscriptionsNow() {
+    guard !autoUpdateRunning else { return }
+    guard !busy else { flash("正在处理其他操作，请稍后再更新订阅"); return }
+    let candidates = profiles.filter { ($0.url ?? "").isEmpty == false }
+    guard !candidates.isEmpty else {
+      flash("没有可在线更新的订阅")
+      return
+    }
+    Task { await performAutoUpdate(profiles: candidates) }
+  }
+
+  private func performAutoUpdate(profiles targets: [NativeStoredProfile]) async {
+    guard !autoUpdateRunning else { return }
+    autoUpdateRunning = true
+    defer { autoUpdateRunning = false }
+    let now = Date().timeIntervalSince1970
+    var updatedNames: [String] = []
+    var failures: [String] = []
+    var activeRunningUpdated: String?
+    var accountSubscription: (url: String, siteName: String?, error: String?)?
+    for profile in targets {
+      // 订阅可能在排队/网络等待期间被其他路径删除；跳过已不存在的项，避免以新 UUID 复活。
+      guard profiles.contains(where: { $0.id == profile.id }) else { continue }
+      var urlToFetch = profile.url ?? ""
+      let kind = profile.kind ?? "subscription"
+      autoUpdateLastByProfile[profile.id] = now
+      if kind == "fboard" {
+        if accountSubscription == nil {
+          do {
+            let (url, site) = try await fetchAccountSubscriptionURL()
+            accountSubscription = (url, site, nil)
+          } catch {
+            accountSubscription = ("", nil, describe(error))
+          }
+        }
+        guard let resolved = accountSubscription, resolved.error == nil, !resolved.url.isEmpty else {
+          failures.append("\(profile.name)：\(accountSubscription?.error ?? "无法获取账户订阅链接")")
+          continue
+        }
+        // 账号订阅：先用账户当前订阅链接替换本地旧链接，再下载更新。
+        urlToFetch = resolved.url
+      }
+      do {
+        let imported = try await importSubscription(urlString: urlToFetch, suggestedName: kind == "fboard" ? (accountSubscription?.siteName ?? profile.name) : profile.name, kind: kind, activate: false)
+        updatedNames.append(imported.name)
+        // 以导入完成时的真实状态为准，而不是循环开始前的快照。
+        if imported.id == activeProfileId, isRunning, snapshot?.profileId == imported.id { activeRunningUpdated = imported.id }
+      } catch {
+        failures.append("\(profile.name)：\(error.localizedDescription)")
+      }
+      saveAutoUpdateLastByProfile()
+    }
+    saveAutoUpdateLastByProfile()
+    let stamp = Date()
+    autoUpdateLastRun = stamp
+    UserDefaults.standard.set(stamp.timeIntervalSince1970, forKey: autoUpdateLastRunKey)
+    if !updatedNames.isEmpty {
+      autoUpdateSummary = "已更新 \(updatedNames.count) 个订阅：\(updatedNames.joined(separator: "、"))"
+      flash(autoUpdateSummary ?? "")
+    }
+    if !failures.isEmpty {
+      let message = "部分订阅更新失败：\(failures.joined(separator: "；"))"
+      if updatedNames.isEmpty { autoUpdateSummary = message; flash(message) } else { autoUpdateSummary = "\(autoUpdateSummary ?? "")；\(message)" }
+    } else if updatedNames.isEmpty {
+      autoUpdateSummary = "所有订阅均为最新"
+      flash(autoUpdateSummary ?? "")
+    }
+    // 只有更新结束时仍是“正在运行的同一个当前订阅”才用新配置重连；用户已暂停/切换则不抢回。
+    if let id = activeRunningUpdated, isRunning, activeProfileId == id, profiles.contains(where: { $0.id == id }) {
+      let restarted = await applyImportedProfile(id)
+      if restarted { flash("订阅已更新并已重连：\(profiles.first { $0.id == id }?.name ?? "")") }
+    }
+  }
+
+  /// 读取原生保存的 Flybit 账号会话（或旧客户端已有会话），取账户当前订阅链接；失效时自动续签一次。
+  private func fetchAccountSubscriptionURL() async throws -> (url: String, siteName: String?) {
+    guard let session = loadAccountSession() else {
+      throw SubscriptionImportError(message: "未登录 Flybit 账号，无法更新账号订阅")
+    }
+    var active = session
+    if let expires = Self.parseISO8601(active.expiresAt), expires.timeIntervalSinceNow <= 10 {
+      active = try await refreshAccountSession(active)
+    }
+    do {
+      let result = try await accountRequest(base: active.baseUrl, path: "/api/user/account", body: nil, token: active.accessToken)
+      return try subscriptionFromAccount(result)
+    } catch let error as AccountHTTPFailure where error.status == 401 {
+      // 其他路径（订阅页登录/重置）可能已续签：优先采用存储里的新令牌，不重复使用旧 refresh token。
+      let refreshed: StoredNativeAccountSession
+      if let stored = loadAccountSession(), stored.accessToken != active.accessToken || stored.refreshToken != active.refreshToken {
+        refreshed = stored
+      } else {
+        refreshed = try await refreshAccountSession(active)
+      }
+      let result = try await accountRequest(base: refreshed.baseUrl, path: "/api/user/account", body: nil, token: refreshed.accessToken)
+      return try subscriptionFromAccount(result)
+    }
+  }
+
+  private func subscriptionFromAccount(_ result: Any) throws -> (url: String, siteName: String?) {
+    guard let dictionary = result as? [String: Any], let raw = dictionary["subscription_url"] as? String,
+          var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme), components.host != nil else {
+      throw SubscriptionImportError(message: "账户没有返回有效的订阅链接")
+    }
+    var items = components.queryItems ?? []
+    items.removeAll { $0.name == "format" }
+    items.append(URLQueryItem(name: "format", value: "clash_meta"))
+    components.queryItems = items
+    guard let url = components.url else { throw SubscriptionImportError(message: "账户订阅链接格式无效") }
+    return (url.absoluteString, dictionary["site_name"] as? String)
+  }
+
+  private struct StoredNativeAccountSession {
+    var baseUrl: String
+    var accessToken: String
+    var refreshToken: String
+    var expiresAt: String
+    var userJSON: String?
+  }
+
+  private struct AccountHTTPFailure: Error { let status: Int; let message: String }
+
+  private func loadAccountSession() -> StoredNativeAccountSession? {
+    let legacyDismissed = UserDefaults.standard.bool(forKey: FlybitSessionStorage.legacyDismissedKey)
+    if let value = try? store.read(FlybitSessionStorage.sessionKey) as? [String: Any],
+       let base = value["baseUrl"] as? String, let access = value["accessToken"] as? String, !access.isEmpty,
+       let refresh = value["refreshToken"] as? String, let expires = value["expiresAt"] as? String {
+      return StoredNativeAccountSession(baseUrl: base, accessToken: access, refreshToken: refresh, expiresAt: expires, userJSON: value["userJSON"] as? String)
+    }
+    // 旧客户端已登录的会话：仅在原生从未登录/登出过时只读接管，不改共享存储。
+    if !legacyDismissed, let raw = try? store.read(clientStateKey) as? [String: Any], let legacy = raw["session"] as? [String: Any],
+       let base = legacy["baseUrl"] as? String, let access = legacy["accessToken"] as? String, !access.isEmpty,
+       let refresh = legacy["refreshToken"] as? String, let expires = legacy["expiresAt"] as? String,
+       let user = legacy["user"] as? [String: Any], JSONSerialization.isValidJSONObject(user),
+       let data = try? JSONSerialization.data(withJSONObject: user) {
+      return StoredNativeAccountSession(baseUrl: base, accessToken: access, refreshToken: refresh, expiresAt: expires, userJSON: String(data: data, encoding: .utf8))
+    }
+    return nil
+  }
+
+  private func persistAccountSession(_ session: StoredNativeAccountSession) {
+    var value: [String: Any] = ["baseUrl": session.baseUrl, "accessToken": session.accessToken, "refreshToken": session.refreshToken, "expiresAt": session.expiresAt]
+    if let userJSON = session.userJSON { value["userJSON"] = userJSON }
+    try? store.write(FlybitSessionStorage.sessionKey, value: value)
+    UserDefaults.standard.set(true, forKey: FlybitSessionStorage.legacyDismissedKey)
+  }
+
+  private func refreshAccountSession(_ active: StoredNativeAccountSession) async throws -> StoredNativeAccountSession {
+    do {
+      let result = try await accountRequest(base: active.baseUrl, path: "/api/auth/refresh", body: ["refresh_token": active.refreshToken], token: nil)
+      guard let dictionary = result as? [String: Any], let access = dictionary["access_token"] as? String, !access.isEmpty,
+            let refresh = dictionary["refresh_token"] as? String, let expires = dictionary["expires_at"] as? String else {
+        throw SubscriptionImportError(message: "账号续签响应无效")
+      }
+      var userJSON = active.userJSON
+      if let user = dictionary["user"] as? [String: Any], JSONSerialization.isValidJSONObject(user),
+         let data = try? JSONSerialization.data(withJSONObject: user) { userJSON = String(data: data, encoding: .utf8) }
+      let next = StoredNativeAccountSession(baseUrl: active.baseUrl, accessToken: access, refreshToken: refresh, expiresAt: expires, userJSON: userJSON)
+      persistAccountSession(next)
+      return next
+    } catch let error as AccountHTTPFailure where error.status == 401 {
+      if let latest = loadAccountSession(), latest.refreshToken != active.refreshToken || latest.accessToken != active.accessToken {
+        return latest
+      }
+      try? store.remove(FlybitSessionStorage.sessionKey)
+      UserDefaults.standard.set(true, forKey: FlybitSessionStorage.legacyDismissedKey)
+      throw SubscriptionImportError(message: "Flybit 登录已过期，请在订阅页重新登录")
+    }
+  }
+
+  private func accountRequest(base: String, path: String, body: [String: Any]?, token: String?) async throws -> Any {
+    guard let url = URL(string: base + path) else { throw SubscriptionImportError(message: "账户请求地址无效") }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 20
+    request.httpMethod = body == nil ? "GET" : "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let body {
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    let data: Data
+    let response: URLResponse
+    do { (data, response) = try await URLSession.shared.data(for: request) }
+    catch { throw SubscriptionImportError(message: "网络请求失败：\(error.localizedDescription)") }
+    guard let http = response as? HTTPURLResponse else { throw SubscriptionImportError(message: "账户服务器没有返回有效响应") }
+    let dict = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    let message = (dict["message"] as? String).map { String($0.prefix(400)) }
+    if http.statusCode == 401 { throw AccountHTTPFailure(status: 401, message: message ?? "登录已失效") }
+    guard (200..<300).contains(http.statusCode) else {
+      throw SubscriptionImportError(message: message ?? "账户请求失败（HTTP \(http.statusCode)）")
+    }
+    if let code = dict["code"] as? Int, code != 0 {
+      throw SubscriptionImportError(message: message ?? "账户请求失败（\(code)）")
+    }
+    return dict["data"] ?? [:]
+  }
+
+  private static func parseISO8601(_ value: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = formatter.date(from: value) { return date }
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter.date(from: value)
+  }
+
+  // MARK: - 离线节点预览与预选
+
+  private func loadOfflineSelections() {
+    guard let data = UserDefaults.standard.data(forKey: offlineSelectionsKey),
+          let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) else { return }
+    offlineSelections = decoded
+  }
+
+  private func persistOfflineSelections() {
+    if let data = try? JSONEncoder().encode(offlineSelections) {
+      UserDefaults.standard.set(data, forKey: offlineSelectionsKey)
+    }
+  }
+
+  /// 按需解析当前配置的离线拓扑；同一配置版本只解析一次，不常驻原始 YAML。
+  func ensureOfflinePreview() {
+    guard let profile = activeProfile else {
+      offlinePreview = nil
+      offlinePreviewKey = nil
+      return
+    }
+    let key = "\(profile.id)|\(profile.revision)"
+    guard offlinePreviewKey != key || offlinePreview == nil else { return }
+    offlinePreviewKey = key
+    let ruleConfig = NativeCustomRuleConfig.applying(customRules: customRulesByProfile[profile.id] ?? [], to: profile.config)
+    let chainCompiled = NativeProxyChainCompiler.compile(
+      chains: proxyChainsByProfile[profile.id] ?? [], ownerProfileId: profile.id,
+      profiles: profiles, chainsByProfile: proxyChainsByProfile, config: ruleConfig
+    )
+    chainCompileIssues = chainCompiled.failures
+    offlinePreview = OfflinePreviewParser.parse(config: chainCompiled.config)
+  }
+
+  /// 将离线预览按用户的预选投影为与内核快照相同形状的策略组（停止态使用）。
+  var offlineProjectedGroups: [NativeProxyGroup] {
+    guard let preview = offlinePreview else { return [] }
+    let profileId = activeProfile?.id ?? ""
+    let selections = offlineSelections[profileId] ?? [:]
+    return preview.groups.map { group in
+      var copy = group
+      let desired = selections[group.name]
+      if let desired, group.selectable == true, group.all?.contains(desired) == true {
+        copy.now = desired
+      } else if group.selectable == true, (group.type == "Selector" || group.type == "URLTest" || group.type == "Fallback") {
+        copy.now = group.type == "Selector" ? (group.all?.first ?? "") : ""
+      } else {
+        copy.now = ""
+      }
+      return copy
+    }
+  }
+
+  var offlineProviderPending: Bool { offlinePreview?.providerPending == true }
+
+  /// 停止态在节点页/菜单侧栏选中节点：只记录预选，连接时再交给内核应用。
+  func selectOfflineNode(group: String, node: String) {
+    guard let profile = activeProfile else { return }
+    var selections = offlineSelections[profile.id] ?? [:]
+    selections[group] = node
+    offlineSelections[profile.id] = selections
+    persistOfflineSelections()
+    flash("已预选 \(node)，连接后生效")
+  }
+
+  private func rememberLiveSelection(profileId: String, group: String, node: String) {
+    var selections = offlineSelections[profileId] ?? [:]
+    selections[group] = node
+    offlineSelections[profileId] = selections
+    persistOfflineSelections()
+  }
+
+  // MARK: - 自启动
+
+  func refreshStartup() {
+    let status = SMAppService.mainApp.status
+    startupEnabled = status == .enabled
+    startupRequiresApproval = status == .requiresApproval
+  }
+
+  func setStartup(_ enabled: Bool) {
+    Task { await applyStartup(enabled) }
+  }
+
+  private func applyStartup(_ enabled: Bool) async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      let service = SMAppService.mainApp
+      if enabled {
+        if service.status != .enabled { try service.register() }
+      } else if service.status != .notRegistered {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+          service.unregister(completionHandler: { error in
+            if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: ()) }
+          })
+        }
+      }
+    } catch {
+      flash("设置自启动失败：\(describe(error))")
+    }
+    refreshStartup()
+  }
+
+  // MARK: - 节点测速（core.delay，批量限并发；详见 NodeLatency.swift）
+
+  /// 校验并保存测速设置；返回错误文案，nil 表示已保存。
+  func saveNodeTestSettings(url: String, timeout: String) -> String? {
+    let normalized = NodeLatencyDefaults.normalizeSettings(url: url, timeout: timeout)
+    if let error = normalized.error { return error }
+    latencyTestURL = normalized.url
+    latencyTestTimeoutMs = normalized.timeoutMs
+    UserDefaults.standard.set(["url": normalized.url, "timeoutMs": normalized.timeoutMs], forKey: nodeTestSettingsKey)
+    flash("测速设置已保存：超时 \(normalized.timeoutMs) ms")
+    return nil
+  }
+
+  private func persistNodeLatencies() {
+    if let data = try? JSONEncoder().encode(nodeLatenciesByProfile) {
+      UserDefaults.standard.set(data, forKey: nodeLatencyCacheKey)
+    }
+  }
+
+  /// 当前订阅所有可测速的真实节点名（排除信息伪节点与链式辅助节点）。
+  var testableNodeNames: [String] {
+    var names: [String] = []
+    var seen = Set<String>()
+    if let nodes = snapshot?.nodes {
+      for node in nodes {
+        guard let name = node.name, NodeLatencyDefaults.isTestableNode(name), seen.insert(name).inserted else { continue }
+        names.append(name)
+      }
+    } else {
+      let groups = isRunning ? groups : offlineProjectedGroups
+      for group in groups {
+        for name in group.nodeNames where NodeLatencyDefaults.isTestableNode(name) && seen.insert(name).inserted { names.append(name) }
+      }
+    }
+    return names
+  }
+
+  private var latencyCacheKeyForCurrentProfile: (profileId: String, revision: String)? {
+    guard let profile = activeProfile, !profile.revision.isEmpty else { return nil }
+    return (profile.id, profile.revision)
+  }
+
+  private func validLatencyResult(for name: String) -> NativeNodeLatency? {
+    guard let key = latencyCacheKeyForCurrentProfile, let result = nodeLatenciesByProfile[key.profileId]?[name] else { return nil }
+    guard result.revision == key.revision, result.url == latencyTestURL, result.timeoutMs == latencyTestTimeoutMs else { return nil }
+    return result
+  }
+
+  func latencyState(for name: String) -> NodeLatencyState {
+    if latencyTestingNodes.contains(name) { return .testing }
+    guard let result = validLatencyResult(for: name) else { return .untested }
+    if result.failed { return .failed(result.message) }
+    if let delay = result.delayMs { return .success(delay) }
+    return .untested
+  }
+
+  func testNodeLatency(_ name: String) { testNodeLatencies(names: [name]) }
+
+  func testAllNodeLatencies() { testNodeLatencies(names: testableNodeNames) }
+
+  /// 批量测速入口：连接中才可执行；限制并发，结果只回填到发起时的订阅/revision/实例，避免串到新配置。
+  func testNodeLatencies(names requested: [String]) {
+    guard isRunning, let revision = snapshot?.revision, !revision.isEmpty,
+          let instanceId = snapshot?.instanceId, !instanceId.isEmpty,
+          let profileId = snapshot?.profileId, !profileId.isEmpty else {
+      flash("请先连接后再进行节点测速")
+      return
+    }
+    guard !latencyBatchRunning else { return }
+    var seen = Set<String>()
+    let names = requested.filter { NodeLatencyDefaults.isTestableNode($0) && seen.insert($0).inserted }
+    guard !names.isEmpty else { flash("当前没有可测速的节点"); return }
+    let url = latencyTestURL
+    let timeout = latencyTestTimeoutMs
+    latencyBatchRunning = true
+    latencyBatchTotal = names.count
+    latencyBatchDone = 0
+    latencyTestingNodes = Set(names)
+
+    Task { [weak self] in
+      await withTaskGroup(of: (String, NativeNodeLatency).self) { group in
+        var nextIndex = 0
+        let initial = min(NodeLatencyDefaults.concurrency, names.count)
+        while nextIndex < initial {
+          let node = names[nextIndex]; nextIndex += 1
+          group.addTask { (node, await NativeNodeLatencyTester.measure(name: node, profileId: profileId, revision: revision, instanceId: instanceId, url: url, timeoutMs: timeout)) }
+        }
+        while let (node, result) = await group.next() {
+          let scopeIsCurrent = await self?.recordLatencyResult(result, node: node, profileId: profileId, revision: revision, instanceId: instanceId) ?? false
+          if nextIndex < names.count, scopeIsCurrent {
+            let next = names[nextIndex]; nextIndex += 1
+            group.addTask { (next, await NativeNodeLatencyTester.measure(name: next, profileId: profileId, revision: revision, instanceId: instanceId, url: url, timeoutMs: timeout)) }
+          }
+        }
+      }
+      await self?.finishLatencyBatch(names: names, profileId: profileId, revision: revision, instanceId: instanceId)
+    }
+  }
+
+  private func latencyScopeIsCurrent(profileId: String, revision: String, instanceId: String) -> Bool {
+    isRunning && snapshot?.profileId == profileId && snapshot?.revision == revision && snapshot?.instanceId == instanceId
+  }
+
+  /// 仅在发起批次时的订阅/revision/实例仍有效时回填结果；返回批次是否仍可继续派发。
+  private func recordLatencyResult(_ result: NativeNodeLatency, node: String, profileId: String, revision: String, instanceId: String) -> Bool {
+    guard latencyScopeIsCurrent(profileId: profileId, revision: revision, instanceId: instanceId) else { return false }
+    var map = nodeLatenciesByProfile[profileId] ?? [:]
+    map[node] = result
+    nodeLatenciesByProfile[profileId] = map
+    latencyBatchDone += 1
+    latencyTestingNodes.remove(node)
+    return true
+  }
+
+  private func finishLatencyBatch(names: [String], profileId: String, revision: String, instanceId: String) {
+    latencyTestingNodes = []
+    latencyBatchRunning = false
+    persistNodeLatencies()
+    guard latencyScopeIsCurrent(profileId: profileId, revision: revision, instanceId: instanceId) else { return }
+    let results = names.compactMap { nodeLatenciesByProfile[profileId]?[$0] }
+    let success = results.filter { !$0.failed && $0.delayMs != nil }.count
+    flash("节点测速完成：成功 \(success) 个，失败 \(results.count - success) 个")
+  }
+
+  // MARK: - 复制命令与提示
+
+  func copyTerminalCommand() {
+    guard let command = terminalCommand else {
+      flash("请先连接，并确认未开启虚拟网卡且本机端口可用")
+      return
+    }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(command, forType: .string)
+    flash("已复制终端代理命令")
+  }
+
+  private static func isImportantMessage(_ text: String) -> Bool {
+    let keys = ["失败", "错误", "无法", "未确认", "未生效", "过期", "无效", "不可用", "异常", "不支持", "未获得", "未授权", "拒绝", "请先", "签名"]
+    return keys.contains { text.contains($0) }
+  }
+
+  /// 轻量提示：普通成功提示约 5 秒后消失；错误/重要提示常驻，用户点 × 关闭或下一条提示替换。
+  func flash(_ text: String) {
+    toastTask?.cancel()
+    toast = text
+    toastIsSticky = Self.isImportantMessage(text)
+    guard !toastIsSticky else { return }
+    toastTask = Task { [weak self] in
+      do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+      guard !Task.isCancelled else { return }
+      if self?.toast == text { self?.toast = nil; self?.toastIsSticky = false }
+    }
+  }
+
+  func dismissToast() {
+    toastTask?.cancel()
+    toast = nil
+    toastIsSticky = false
+  }
+
+  private func describe(_ error: Error) -> String {
+    if let native = error as? NodexNativeError { return native.message }
+    return error.localizedDescription
+  }
+}
+
+struct NativeTrafficResult: Decodable {
+  var retentionDays: Int?
+  var today: String?
+  var rows: [NativeTrafficDay]?
+  var breakdown: NativeTrafficBreakdown?
+}
+
+struct NativeTrafficDay: Decodable {
+  var date: String
+  var upload: Int64?
+  var download: Int64?
+}
+
+struct NativeTrafficBreakdown: Decodable {
+  var kind: String?
+  var days: Int?
+  var page: Int?
+  var pageSize: Int?
+  var total: Int?
+  var rows: [NativeTrafficBreakdownRow]?
+}
+
+struct NativeTrafficBreakdownRow: Decodable, Identifiable {
+  var name: String
+  var label: String?
+  var other: Bool?
+  var upload: Int64?
+  var download: Int64?
+  var id: String { name }
+}
+
+
+struct NativeLogPage: Decodable {
+  var rows: [NativeLogRecord]?
+  var through: UInt64?
+  var next: UInt64?
+  var more: Bool?
+}
+
+
+struct SubscriptionImportError: LocalizedError {
+  let message: String
+  var errorDescription: String? { message }
+}
